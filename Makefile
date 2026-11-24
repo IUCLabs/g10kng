@@ -1,7 +1,7 @@
 BINARY  := g10kng
 DIST    := dist
-VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-GOFLAGS := -ldflags="-s -w -X main.version=$(VERSION)"
+VERSION := $(patsubst v%,%,$(shell git describe --tags --always --dirty 2>/dev/null || echo dev))
+LDFLAGS := -ldflags="-s -w -X main.version=$(VERSION)"
 OS      ?= $(shell go env GOOS)
 ARCH    ?= $(shell go env GOARCH)
 
@@ -11,7 +11,7 @@ all: build
 
 # Build the single static binary into dist/.
 build:
-	CGO_ENABLED=0 GOOS=$(OS) GOARCH=$(ARCH) go build $(GOFLAGS) -o $(DIST)/$(BINARY) .
+	CGO_ENABLED=0 GOOS=$(OS) GOARCH=$(ARCH) go build $(LDFLAGS) -o $(DIST)/$(BINARY) .
 
 test:
 	go test -v -race ./...
@@ -29,7 +29,7 @@ clean:
 	rm -rf $(DIST) $(BINARY)
 
 install:
-	go install $(GOFLAGS) .
+	go install $(LDFLAGS) .
 
 # Build every release artifact locally without publishing: the raw binary and
 # the RPM.

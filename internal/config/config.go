@@ -69,10 +69,10 @@ type PuppetserverFlush struct {
 }
 
 type rawConfig struct {
-	CacheDir string               `yaml:"cachedir"`
-	Sources  map[string]rawSource `yaml:"sources"`
-	Forge    Forge                `yaml:"forge"`
-	G10kng   yaml.Node            `yaml:"g10kng"`
+	CacheDir string    `yaml:"cachedir"`
+	Sources  yaml.Node `yaml:"sources"`
+	Forge    Forge     `yaml:"forge"`
+	G10kng   yaml.Node `yaml:"g10kng"`
 }
 
 type rawSource struct {
@@ -114,20 +114,15 @@ func Parse(data []byte) (*Config, error) {
 	if err := decodeStrict(&raw.G10kng, &cfg.G10kng); err != nil {
 		return nil, fmt.Errorf("g10kng: %w", err)
 	}
+	if !hasKey(&raw.G10kng, "workers") {
+		cfg.G10kng.Workers = DefaultWorkers
+	}
 
-	names := make([]string, 0, len(raw.Sources))
-	for name := range raw.Sources {
-		names = append(names, name)
+	sources, err := decodeSources(&raw.Sources)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		rs := raw.Sources[name]
-		prefix, err := resolvePrefix(name, &rs.Prefix)
-		if err != nil {
-			return nil, fmt.Errorf("sources.%s.prefix: %w", name, err)
-		}
-		cfg.Sources = append(cfg.Sources, Source{Name: name, Remote: rs.Remote, Basedir: rs.Basedir, Prefix: prefix})
-	}
+	cfg.Sources = sources
 
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -150,6 +145,48 @@ func stripSymbolKeys(n *yaml.Node) {
 	for _, c := range n.Content {
 		stripSymbolKeys(c)
 	}
+}
+
+// decodeSources keeps document order: r10k resolves environment name
+// collisions between sources by the order they are declared.
+func decodeSources(n *yaml.Node) ([]Source, error) {
+	if n.Kind == 0 || n.Tag == "!!null" {
+		return nil, nil
+	}
+	if n.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("sources: line %d: must be a mapping", n.Line)
+	}
+	var out []Source
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		name := n.Content[i].Value
+		if seen[name] {
+			return nil, fmt.Errorf("sources: line %d: duplicate source %q", n.Content[i].Line, name)
+		}
+		seen[name] = true
+		var rs rawSource
+		if err := n.Content[i+1].Decode(&rs); err != nil {
+			return nil, fmt.Errorf("sources.%s: %w", name, err)
+		}
+		prefix, err := resolvePrefix(name, &rs.Prefix)
+		if err != nil {
+			return nil, fmt.Errorf("sources.%s.prefix: %w", name, err)
+		}
+		out = append(out, Source{Name: name, Remote: rs.Remote, Basedir: rs.Basedir, Prefix: prefix})
+	}
+	return out, nil
+}
+
+func hasKey(n *yaml.Node, key string) bool {
+	if n.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeStrict(n *yaml.Node, out *G10kng) error {
@@ -222,9 +259,6 @@ func (c *Config) applyDefaults() {
 	if g.RetiredRetention == 0 {
 		g.RetiredRetention = DefaultRetiredRetention
 	}
-	if g.Workers == 0 {
-		g.Workers = DefaultWorkers
-	}
 	for _, hooks := range [][]Hook{g.PreHooks, g.PostHooks} {
 		for i := range hooks {
 			if hooks[i].Timeout == 0 {
@@ -254,7 +288,21 @@ func (c *Config) Validate() error {
 	if len(c.Sources) == 0 {
 		errs = append(errs, errors.New("sources: at least one source is required"))
 	}
-	for _, s := range c.Sources {
+	owners := map[[2]string]string{}
+	for i, s := range c.Sources {
+		dir := filepath.Clean(s.Basedir)
+		for _, o := range c.Sources[:i] {
+			od := filepath.Clean(o.Basedir)
+			if isWithin(dir, od) || isWithin(od, dir) {
+				errs = append(errs, fmt.Errorf("sources.%s: basedir %q is nested with basedir %q of sources.%s", s.Name, s.Basedir, o.Basedir, o.Name))
+			}
+		}
+		key := [2]string{dir, SanitizeEnvName(s.Prefix)}
+		if other, ok := owners[key]; ok {
+			errs = append(errs, fmt.Errorf("sources.%s: shares basedir %q and prefix %q with sources.%s, so environment names would collide", s.Name, s.Basedir, s.Prefix, other))
+		} else {
+			owners[key] = s.Name
+		}
 		if s.Remote == "" {
 			errs = append(errs, fmt.Errorf("sources.%s.remote is required", s.Name))
 		}
@@ -262,13 +310,16 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("sources.%s.basedir must be absolute, got %q", s.Name, s.Basedir))
 		}
 	}
+	if !filepath.IsAbs(c.CacheDir) {
+		errs = append(errs, fmt.Errorf("cachedir must be absolute, got %q", c.CacheDir))
+	}
 	if !filepath.IsAbs(g.DataDir) {
 		errs = append(errs, fmt.Errorf("g10kng.data_dir must be absolute, got %q", g.DataDir))
 	}
 	if g.RetiredRetention < 0 {
 		errs = append(errs, fmt.Errorf("g10kng.retired_retention must not be negative, got %s", g.RetiredRetention))
 	}
-	if g.Workers < 0 {
+	if g.Workers < 1 {
 		errs = append(errs, fmt.Errorf("g10kng.workers must be positive, got %d", g.Workers))
 	}
 	seen := map[string]bool{}
@@ -304,4 +355,15 @@ func (c *Config) Validate() error {
 	}
 	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	return errors.Join(errs...)
+}
+
+// isWithin reports whether dir lies strictly inside parent; both must be clean.
+func isWithin(dir, parent string) bool {
+	if dir == parent {
+		return false
+	}
+	if !strings.HasSuffix(parent, string(filepath.Separator)) {
+		parent += string(filepath.Separator)
+	}
+	return strings.HasPrefix(dir, parent)
 }

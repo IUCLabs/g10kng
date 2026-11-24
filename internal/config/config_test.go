@@ -82,9 +82,9 @@ g10kng:
 		t.Fatal(err)
 	}
 	wantSources := []Source{
+		{Name: "puppet", Remote: "https://git.example.com/puppet.git", Basedir: DefaultBasedir, Prefix: "puppet"},
 		{Name: "hiera", Remote: "https://git.example.com/hiera.git", Basedir: "/etc/puppetlabs/code/hiera", Prefix: "data"},
 		{Name: "plain", Remote: "https://git.example.com/plain.git", Basedir: DefaultBasedir},
-		{Name: "puppet", Remote: "https://git.example.com/puppet.git", Basedir: DefaultBasedir, Prefix: "puppet"},
 	}
 	if !reflect.DeepEqual(cfg.Sources, wantSources) {
 		t.Errorf("sources = %+v, want %+v", cfg.Sources, wantSources)
@@ -140,12 +140,22 @@ func TestParseErrors(t *testing.T) {
 		{"relative basedir", "sources:\n  a:\n    remote: r\n    basedir: envs\n", []string{"basedir must be absolute"}},
 		{"prefix list", "sources:\n  a:\n    remote: r\n    prefix: [x]\n", []string{"sources.a.prefix"}},
 		{"invalid duration", minimal + "g10kng:\n  retired_retention: soon\n", []string{"g10kng:", "line 6", "time.Duration"}},
-		{"integer duration", minimal + "g10kng:\n  retired_retention: 3600\n", []string{"g10kng:"}},
+		{"integer duration", minimal + "g10kng:\n  retired_retention: 3600\n", []string{"g10kng:", "line 6: cannot unmarshal !!int `3600` into time.Duration"}},
 		{"negative duration", minimal + "g10kng:\n  retired_retention: -1h\n", []string{"retired_retention must not be negative"}},
-		{"invalid hook timeout", minimal + "g10kng:\n  post_hooks:\n    - name: a\n      command: [x]\n      timeout: 5 minutes\n", []string{"g10kng:"}},
+		{"invalid hook timeout", minimal + "g10kng:\n  post_hooks:\n    - name: a\n      command: [x]\n      timeout: 5 minutes\n", []string{"g10kng:", "line 9: cannot unmarshal !!str `5 minutes` into time.Duration"}},
 		{"unknown g10kng key", minimal + "g10kng:\n  data_dri: /x\n", []string{`line 6: unknown key "data_dri"`}},
 		{"unknown hook key", minimal + "g10kng:\n  post_hooks:\n    - name: a\n      cmd: [x]\n", []string{`unknown key "cmd"`}},
-		{"negative workers", minimal + "g10kng:\n  workers: -2\n", []string{"workers must be positive"}},
+		{"negative workers", minimal + "g10kng:\n  workers: -2\n", []string{"g10kng.workers must be positive, got -2"}},
+		{"zero workers", minimal + "g10kng:\n  workers: 0\n", []string{"g10kng.workers must be positive, got 0"}},
+		{"sources not a mapping", "sources: [a]\n", []string{"sources: line 1: must be a mapping"}},
+		{"duplicate source after symbol strip", "sources:\n  a:\n    remote: r\n  :a:\n    remote: s\n", []string{`sources: line 4: duplicate source "a"`}},
+		{"shared basedir without prefix", "sources:\n  a:\n    remote: r\n  b:\n    remote: s\n", []string{`sources.b: shares basedir "/etc/puppetlabs/code/environments" and prefix "" with sources.a`}},
+		{"shared basedir same prefix", "sources:\n  a:\n    remote: r\n    basedir: /e/\n    prefix: x\n  b:\n    remote: s\n    basedir: /e\n    prefix: x\n", []string{`sources.b: shares basedir "/e" and prefix "x" with sources.a`}},
+		{"prefix true matches named prefix", "sources:\n  a:\n    remote: r\n    prefix: true\n  b:\n    remote: s\n    prefix: a\n", []string{`sources.b: shares basedir "/etc/puppetlabs/code/environments" and prefix "a" with sources.a`}},
+		{"prefixes collide after sanitising", "sources:\n  a:\n    remote: r\n    basedir: /e\n    prefix: a-b\n  b:\n    remote: s\n    basedir: /e\n    prefix: a_b\n", []string{`sources.b: shares basedir "/e" and prefix "a_b" with sources.a`}},
+		{"nested basedir", "sources:\n  a:\n    remote: r\n    basedir: /e\n  b:\n    remote: s\n    basedir: /e/sub/\n", []string{`sources.b: basedir "/e/sub/" is nested with basedir "/e" of sources.a`}},
+		{"basedir under root", "sources:\n  a:\n    remote: r\n    basedir: /e\n  b:\n    remote: s\n    basedir: /\n", []string{`sources.b: basedir "/" is nested with basedir "/e" of sources.a`}},
+		{"relative cachedir", minimal + "cachedir: rel\n", []string{`cachedir must be absolute, got "rel"`}},
 		{"relative data_dir", minimal + "g10kng:\n  data_dir: data\n", []string{"data_dir must be absolute"}},
 		{"hook without name or command", minimal + "g10kng:\n  pre_hooks:\n    - timeout: 1m\n", []string{"pre_hooks[0].name is required", "pre_hooks[0].command is required"}},
 		{"duplicate hook names", minimal + "g10kng:\n  pre_hooks:\n    - {name: a, command: [x]}\n  post_hooks:\n    - {name: a, command: [y]}\n", []string{`post_hooks[0]: duplicate hook name "a"`}},
@@ -164,6 +174,69 @@ func TestParseErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestParseKeepsSourceOrder(t *testing.T) {
+	cfg, err := Parse([]byte(`
+sources:
+  zulu:
+    remote: z
+    prefix: true
+  alpha:
+    remote: a
+    prefix: true
+  mike:
+    remote: m
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range cfg.Sources {
+		got = append(got, s.Name)
+	}
+	if want := []string{"zulu", "alpha", "mike"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("source order = %v, want %v", got, want)
+	}
+}
+
+func TestParseSharedBasedirDistinctPrefixes(t *testing.T) {
+	cfg, err := Parse([]byte(`
+sources:
+  a:
+    remote: r
+    basedir: /e
+    prefix: true
+  b:
+    remote: s
+    basedir: /e
+    prefix: other
+  c:
+    remote: t
+    basedir: /e
+`))
+	if err != nil {
+		t.Fatalf("distinct prefixes on a shared basedir should be allowed: %v", err)
+	}
+	if len(cfg.Sources) != 3 {
+		t.Errorf("sources = %+v", cfg.Sources)
+	}
+}
+
+func TestParseSiblingBasedirsWithSharedPrefix(t *testing.T) {
+	if _, err := Parse([]byte("sources:\n  a:\n    remote: r\n    basedir: /e\n  b:\n    remote: s\n    basedir: /ee\n")); err != nil {
+		t.Fatalf("sibling basedirs sharing a string prefix should be allowed: %v", err)
+	}
+}
+
+func TestParseWorkersDefaultOnlyWhenAbsent(t *testing.T) {
+	cfg, err := Parse([]byte(minimal + "g10kng:\n  data_dir: /srv/g\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.G10kng.Workers != DefaultWorkers {
+		t.Errorf("workers = %d, want default %d", cfg.G10kng.Workers, DefaultWorkers)
 	}
 }
 
