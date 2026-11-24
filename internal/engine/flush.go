@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,24 +44,11 @@ func (e *Engine) flushClient() (*http.Client, error) {
 			return
 		}
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
 		tr.TLSClientConfig = &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: pool, MinVersion: tls.VersionTLS12}
 		e.flusher.client = &http.Client{Transport: tr, Timeout: flushTimeout}
 	})
 	return e.flusher.client, e.flusher.err
-}
-
-// flush asks puppetserver to drop its cached copy of env. It is best effort:
-// puppetserver also expires environments on its own, so a failure is only
-// logged.
-func (e *Engine) flush(ctx context.Context, env string) {
-	if !e.cfg.G10kng.PuppetserverFlush.Enabled {
-		return
-	}
-	if err := e.doFlush(ctx, env); err != nil {
-		e.log.Warn("puppetserver environment cache flush failed", "env", env, "err", err)
-		return
-	}
-	e.log.Info("flushed puppetserver environment cache", "env", env)
 }
 
 func (e *Engine) doFlush(ctx context.Context, env string) error {
@@ -84,19 +74,46 @@ func (e *Engine) doFlush(ctx context.Context, env string) error {
 	return nil
 }
 
-// flushAll flushes envs with at most workers requests in flight.
+// flushAll asks puppetserver to drop its cached copy of each env, with at
+// most workers requests in flight. It is best effort: puppetserver also
+// expires environments on its own, so failures are only logged, and once
+// puppetserver proves unreachable the remaining flushes are skipped.
 func (e *Engine) flushAll(ctx context.Context, envs []string) {
 	if !e.cfg.G10kng.PuppetserverFlush.Enabled || len(envs) == 0 {
 		return
 	}
 	sem := make(chan struct{}, max(e.cfg.G10kng.Workers, 1))
-	var wg sync.WaitGroup
+	var (
+		wg          sync.WaitGroup
+		unreachable atomic.Bool
+		skipped     atomic.Int64
+	)
 	for _, env := range envs {
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			e.flush(ctx, env)
+			if unreachable.Load() {
+				skipped.Add(1)
+				return
+			}
+			err := e.doFlush(ctx, env)
+			switch {
+			case err == nil:
+				e.log.Info("flushed puppetserver environment cache", "env", env)
+				return
+			case isUnreachable(err):
+				unreachable.Store(true)
+			}
+			e.log.Warn("puppetserver environment cache flush failed", "env", env, "err", err)
 		})
 	}
 	wg.Wait()
+	if n := skipped.Load(); n > 0 {
+		e.log.Warn("puppetserver unreachable, skipped remaining environment cache flushes", "skipped", n)
+	}
+}
+
+func isUnreachable(err error) bool {
+	var op *net.OpError
+	return errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || (errors.As(err, &op) && op.Op == "dial")
 }

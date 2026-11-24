@@ -104,8 +104,8 @@ func hookReplacer(vars map[string]string) *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
-// runHook execs the hook without a shell in its own process group, so a
-// timeout or cancel stops every process it started.
+// runHook execs the hook without a shell in its own process group, which is
+// killed once the hook exits so nothing it started outlives it.
 func runHook(ctx context.Context, h config.Hook, dir string, vars map[string]string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, h.Timeout)
 	defer cancel()
@@ -137,9 +137,11 @@ func runHook(ctx context.Context, h config.Hook, dir string, vars map[string]str
 	mu.Lock()
 	if kill != nil {
 		kill.Stop()
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	mu.Unlock()
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):

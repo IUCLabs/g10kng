@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,15 +10,19 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -155,6 +160,69 @@ func TestFlushFailureDoesNotFailDeploy(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "load client cert") {
 		t.Errorf("no warning for unreadable key:\n%s", logs.String())
+	}
+}
+
+func TestUnreachablePuppetserverSkipsRemainingFlushes(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	f.cfg.G10kng.Workers = 1
+	_, fc := newFlushServer(t, http.StatusNoContent)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc.URL = "https://" + ln.Addr().String()
+	_ = ln.Close()
+	f.cfg.G10kng.PuppetserverFlush = fc
+	var logs bytes.Buffer
+	res := f.mustDeploy(f.engine(WithLogger(slog.New(slog.NewTextHandler(&logs, nil)))))
+	for _, env := range []string{"main", "benvin_foo_bar"} {
+		if res[env].Action != ActionDeployed {
+			t.Errorf("%s = %+v", env, res[env])
+		}
+	}
+	out := logs.String()
+	if n := strings.Count(out, "puppetserver environment cache flush failed"); n != 1 {
+		t.Errorf("%d flush attempts logged, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "skipped remaining environment cache flushes") || !strings.Contains(out, "skipped=1") {
+		t.Errorf("no skip warning:\n%s", out)
+	}
+}
+
+func TestFlushAfterAllSwaps(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	f.cfg.G10kng.Workers = 1
+	srv, fc := newFlushServer(t, http.StatusNoContent)
+	f.cfg.G10kng.PuppetserverFlush = fc
+	e := f.engine()
+	e.beforeSwap = func(string, int) error {
+		if got := srv.got(); len(got) != 0 {
+			t.Errorf("flushed %q before every swap was done", got)
+		}
+		return nil
+	}
+	f.mustDeploy(e)
+	if got := srv.got(); len(got) != 2 {
+		t.Errorf("flushes = %q", got)
+	}
+}
+
+func TestIsUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{&url.Error{Op: "Delete", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}}, true},
+		{&url.Error{Op: "Delete", Err: context.DeadlineExceeded}, true},
+		{errors.New("500 Internal Server Error"), false},
+		{&net.OpError{Op: "read", Err: syscall.ECONNRESET}, false},
+	} {
+		if got := isUnreachable(tc.err); got != tc.want {
+			t.Errorf("isUnreachable(%v) = %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }
 

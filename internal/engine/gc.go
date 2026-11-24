@@ -25,17 +25,16 @@ func (e *Engine) GC(ctx context.Context) ([]Result, error) {
 		return nil, err
 	}
 	defer unlock()
-	return e.gc(ctx, nil)
+	return e.gc(ctx)
 }
 
 // gc runs under the deploy lock. A slot is removed when no link targets it and
 // it either has no metadata (a failed build) or was retired longer than
 // retired_retention ago. Its dir is renamed aside before deletion and its
 // metadata removed last, so a crash never leaves a half-deleted slot that
-// metadata still offers for reuse. Env dirs left empty are removed only for
-// envs known to be gone from every source (live non-nil), since .last-slot
-// must outlive failed builds of a live env.
-func (e *Engine) gc(ctx context.Context, live map[string]bool) ([]Result, error) {
+// metadata still offers for reuse. Env dirs and their .last-slot are kept
+// forever, so a recreated branch never reuses a slot number.
+func (e *Engine) gc(ctx context.Context) ([]Result, error) {
 	var errs []error
 	if err := e.removeAll(filepath.Join(e.dataDir(), hooksTmpDir)); err != nil {
 		errs = append(errs, err)
@@ -46,7 +45,7 @@ func (e *Engine) gc(ctx context.Context, live map[string]bool) ([]Result, error)
 	}
 	var results []Result
 	for _, dir := range envDirs {
-		res, err := e.gcEnv(dir, live)
+		res, err := e.gcEnv(dir)
 		results = append(results, res...)
 		if err != nil {
 			errs = append(errs, err)
@@ -121,7 +120,7 @@ func (e *Engine) linkTargets() (map[string]bool, error) {
 	return targets, errors.Join(errs...)
 }
 
-func (e *Engine) gcEnv(dir string, live map[string]bool) ([]Result, error) {
+func (e *Engine) gcEnv(dir string) ([]Result, error) {
 	name, _ := filepath.Rel(e.dataDir(), dir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -186,11 +185,6 @@ func (e *Engine) gcEnv(dir string, live map[string]bool) ([]Result, error) {
 		e.log.Info("removed slot", "env", name, "slot", n, "reason", reason)
 		results = append(results, res)
 	}
-	if len(errs) == 0 && live != nil && !live[name] && filepath.Dir(dir) == e.dataDir() {
-		if err := e.removeIfEmpty(dir); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	return results, errors.Join(errs...)
 }
 
@@ -208,36 +202,6 @@ func (e *Engine) removeSlot(dir string, n int) error {
 		return err
 	}
 	return e.removeAll(trash)
-}
-
-// removeIfEmpty deletes the dir of a gone env once it holds nothing but
-// g10kng's own dotfiles. .last-slot goes with it: with no slot, metadata or
-// link of the env left, a recreated branch restarting at slot 1 cannot be
-// confused with anything.
-func (e *Engine) removeIfEmpty(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, ent := range entries {
-		if !ent.Type().IsRegular() || !strings.HasPrefix(ent.Name(), ".") {
-			return nil
-		}
-	}
-	targets, err := e.linkTargets()
-	if err != nil {
-		return err
-	}
-	for t := range targets {
-		if filepath.Dir(t) == dir {
-			return nil
-		}
-	}
-	if err := e.removeAll(dir); err != nil {
-		return err
-	}
-	e.log.Info("removed empty environment dir", "dir", dir)
-	return nil
 }
 
 // allCaches returns every bare repo under cachedir, so a standalone gc prunes

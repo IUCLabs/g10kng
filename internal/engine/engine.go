@@ -205,24 +205,26 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 			queue = append(queue, refs[0])
 		}
 	}
-	results = append(results, e.deployAll(ctx, queue, seeds)...)
+	deployed := e.deployAll(ctx, queue, seeds)
+	results = append(results, deployed...)
+	var flush []string
+	for _, r := range deployed {
+		if r.Action == ActionDeployed || r.Action == ActionRestored {
+			flush = append(flush, r.Env)
+		}
+	}
 
 	if len(only) == 0 {
-		removed, err := e.removeGone(ctx, envs, failedSources)
+		removed, unlinked, err := e.removeGone(envs, failedSources)
 		results = append(results, removed...)
+		flush = append(flush, unlinked...)
 		if err != nil {
 			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 		}
 	}
+	e.flushAll(ctx, flush)
 	if !e.noGC {
-		var live map[string]bool
-		if len(failedSources) == 0 {
-			live = map[string]bool{}
-			for name := range envs {
-				live[name] = true
-			}
-		}
-		if _, err := e.gc(ctx, live); err != nil {
+		if _, err := e.gc(ctx); err != nil {
 			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 		}
 	}
@@ -293,7 +295,6 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 			}
 			res.Action = ActionRestored
 			e.log.Info("restored", "env", ref.name, "slot", n, "sha", ref.sha)
-			e.flushSwapped(ctx, ref)
 			return res
 		}
 	}
@@ -319,14 +320,7 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 	}
 	res.Action = ActionDeployed
 	e.log.Info("deployed", "env", ref.name, "slot", n, "sha", ref.sha, "seeded", seedDir != "", "took", time.Since(start).Round(time.Millisecond))
-	e.flushSwapped(ctx, ref)
 	return res
-}
-
-func (e *Engine) flushSwapped(ctx context.Context, ref envRef) {
-	if !ref.seed {
-		e.flush(ctx, ref.name)
-	}
 }
 
 // activate records m as current and swaps the link to it. Reconciling before
@@ -405,12 +399,13 @@ func (e *Engine) reconcile(ref envRef) (envState, error) {
 
 // removeGone unlinks environments no source provides any more and retires
 // their slots; the slot dirs are left for gc. An environment whose owning
-// source failed to fetch is kept, since its absence proves nothing.
-func (e *Engine) removeGone(ctx context.Context, live map[string][]envRef, failedSources map[string]bool) ([]Result, error) {
+// source failed to fetch is kept, since its absence proves nothing. It also
+// returns the envs whose links it removed.
+func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]bool) ([]Result, []string, error) {
 	links := map[string][]string{}
 	entries, err := os.ReadDir(e.dataDir())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, ent := range entries {
 		if ent.IsDir() && ent.Name() != SeedEnv && !strings.HasPrefix(ent.Name(), ".") {
@@ -478,8 +473,7 @@ func (e *Engine) removeGone(ctx context.Context, live map[string][]envRef, faile
 			results = append(results, Result{Env: name, Action: ActionRemoved})
 		}
 	}
-	e.flushAll(ctx, unlinked)
-	return results, errors.Join(errs...)
+	return results, unlinked, errors.Join(errs...)
 }
 
 // ownedByFetched reports whether every slot of the environment in dir came

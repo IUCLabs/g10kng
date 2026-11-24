@@ -136,33 +136,27 @@ func TestGCSurvivesCrashMidRemoval(t *testing.T) {
 	}
 }
 
-func TestGCRemovesGoneEnvDirOnlyWhenEmpty(t *testing.T) {
+func TestGCKeepsGoneEnvDirSoSlotsAreNeverReused(t *testing.T) {
 	r := newBranchedRemote(t)
 	f := newFixture(t, r)
-	e := f.engine()
-	f.mustDeploy(e)
+	f.mustDeploy(f.engine())
 	gitT(t, r.dir, "branch", "-D", "benvin/foo-bar")
-	f.mustDeploy(e)
-	if !exists(f.envDir("benvin_foo_bar")) {
-		t.Fatal("env dir removed while its retired slot is within retention")
-	}
+	f.mustDeploy(f.engine())
 
 	f.clock = f.clock.Add(time.Hour)
-	if _, err := f.engine().GC(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if exists(f.slot("benvin_foo_bar", 1)) {
+	f.mustDeploy(f.engine())
+	if exists(f.slot("benvin_foo_bar", 1)) || exists(metaPath(f.envDir("benvin_foo_bar"), 1)) {
 		t.Fatal("expired slot of a gone env kept")
 	}
 	if !exists(filepath.Join(f.envDir("benvin_foo_bar"), lastSlotFile)) {
-		t.Error("standalone gc removed an env dir it cannot know is gone")
+		t.Fatal(".last-slot of a gone env removed")
 	}
-	f.mustDeploy(e)
-	if exists(f.envDir("benvin_foo_bar")) {
-		t.Error("empty dir of a gone env kept")
-	}
-	if !exists(f.envDir("main")) {
-		t.Error("live env dir removed")
+
+	r.checkout("-b", "benvin/foo-bar")
+	r.checkout("main")
+	res := f.mustDeploy(f.engine())
+	if got := res["benvin_foo_bar"]; got.Action != ActionDeployed || got.Slot != 2 {
+		t.Errorf("recreated branch = %+v, want deployed to slot 2", got)
 	}
 }
 

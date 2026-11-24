@@ -106,16 +106,17 @@ or were retired more than `retired_retention` ago; links are re-read before
 each removal. A slot dir is renamed aside before it is deleted and its
 metadata removed last, so a crash mid-gc never leaves a half-deleted slot
 that could be restored; the next gc finishes the job. Caches get
-`git worktree prune`. A deploy also removes the env dir of a branch gone from
-every source once it holds no slot or metadata, taking `.last-slot` with it;
-until then slot numbers are never reused.
+`git worktree prune`. Env dirs and their `.last-slot` are never removed, so a
+recreated branch never reuses a slot number.
 
 ## Puppetserver cache flush
 
-With `puppetserver_flush.enabled`, every swap and every removed environment
-is followed by `DELETE <url>/puppet-admin-api/v1/environment-cache?environment=<env>`
-using the client cert/key and CA given (at most `workers` in flight). A failed
-flush is logged as a warning and never fails the deploy.
+With `puppetserver_flush.enabled`, once all environments are built every
+swapped or removed environment gets
+`DELETE <url>/puppet-admin-api/v1/environment-cache?environment=<env>` using
+the client cert/key and CA given (at most `workers` in flight). A failed flush
+is logged as a warning and never fails the deploy; after the first connect or
+timeout error the rest of the run's flushes are skipped.
 
 ## Puppetfile modules
 

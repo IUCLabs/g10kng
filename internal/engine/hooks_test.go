@@ -173,6 +173,28 @@ func TestHookTimeoutKillsGroupAndKeepsOldSlot(t *testing.T) {
 	}
 }
 
+func TestHookBackgroundChildKilledOnExit(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	f := newFixture(t, r)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	f.cfg.G10kng.PostHooks = []config.Hook{shHook("bg", `sleep 60 >/dev/null 2>&1 & echo $! > "$1"`, pidFile)}
+	if res := f.mustDeploy(f.engine(WithPostHooks())); res["main"].Action != ActionDeployed {
+		t.Fatalf("result = %+v", res["main"])
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, pidFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil && !isZombie(pid) {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("background child %d outlived its hook", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func isZombie(pid int) bool {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
