@@ -61,10 +61,19 @@ source sets `prefix` (`true` uses the source name).
 <data_dir>/
   .lock                                     flock, one run per data_dir
   .cache/                                   bare git repos per source/module
-  seed/<N>/                                 pristine default branch, no hooks
+  seed/<source>/<N>/                        pristine default branch, no hooks
+  seed/<source>/current -> <N>              seed's current slot, never in basedir
   <env>/<N>/                                slot (worktree + modules)
   <env>/<N>.yaml                            slot metadata, written on success
 ```
+
+A slot is `git worktree add --no-checkout` from the bare cache, hardlinked
+from the current seed slot, then `git read-tree --reset -u` against the seed's
+index so only differing paths are unlinked and recreated. Metadata is written
+only for a fully built slot; the basedir symlink is the source of truth and
+metadata is reconciled to it at the start of every run and around every swap.
+A branch deleted on the remote has its symlink removed and its slots retired.
+The env name `seed` is reserved.
 
 ## Development
 

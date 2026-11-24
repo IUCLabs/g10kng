@@ -1,0 +1,486 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+var baseFiles = map[string]string{
+	"environment.conf":            "modulepath = site:modules\n",
+	"Puppetfile":                  "mod 'stdlib'\n",
+	"site/role/manifests/a.pp":    "class role::a {}\n",
+	"site/role/manifests/b.pp":    "class role::b {}\n",
+	"site/profile/manifests/c.pp": "class profile::c {}\n",
+	"data/common.yaml":            "---\nkey: value\n",
+}
+
+func newBranchedRemote(t *testing.T) *remote {
+	r := newRemote(t, baseFiles)
+	r.checkout("-b", "benvin/foo-bar")
+	r.commit(map[string]string{"data/branch.yaml": "---\nbranch: true\n"})
+	r.checkout("main")
+	return r
+}
+
+func TestFirstDeploy(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	res := f.mustDeploy(f.engine())
+
+	for env, want := range map[string]Action{"seed/control": ActionDeployed, "main": ActionDeployed, "benvin_foo_bar": ActionDeployed} {
+		if got := res[env]; got.Action != want || got.Slot != 1 {
+			t.Errorf("%s: got %+v, want %s slot 1", env, got, want)
+		}
+	}
+	if f.target("main") != f.slot("main", 1) || f.target("benvin_foo_bar") != f.slot("benvin_foo_bar", 1) {
+		t.Fatalf("links: main=%s benvin_foo_bar=%s", f.target("main"), f.target("benvin_foo_bar"))
+	}
+	m := f.meta(f.envDir("benvin_foo_bar"), 1)
+	want := Metadata{Env: "benvin_foo_bar", Branch: "benvin/foo-bar", Source: "control", SHA: r.sha("benvin/foo-bar"), Slot: 1, State: StateCurrent, CreatedAt: f.clock}
+	if m != want {
+		t.Errorf("metadata = %+v, want %+v", m, want)
+	}
+	slot := f.slot("benvin_foo_bar", 1)
+	if got := readFile(t, filepath.Join(slot, "data/branch.yaml")); got != "---\nbranch: true\n" {
+		t.Errorf("branch file = %q", got)
+	}
+	if head := gitT(t, slot, "rev-parse", "HEAD"); head != r.sha("benvin/foo-bar") {
+		t.Errorf("slot HEAD = %s", head)
+	}
+	f.assertClean(slot)
+	f.assertClean(f.slot("main", 1))
+	f.assertClean(slotDir(f.seedDir(), 1))
+
+	seedFile := filepath.Join(slotDir(f.seedDir(), 1), "site/role/manifests/a.pp")
+	if !sameInode(t, seedFile, filepath.Join(slot, "site/role/manifests/a.pp")) {
+		t.Error("unchanged file is not hardlinked from the seed")
+	}
+	if sameInode(t, filepath.Join(slotDir(f.seedDir(), 1), ".git"), filepath.Join(slot, ".git")) {
+		t.Error(".git must belong to the slot's own worktree")
+	}
+}
+
+func TestSeedNeverLinkedIntoBasedir(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	r.checkout("-b", "seed")
+	r.commit(map[string]string{"x": "y\n"})
+	r.checkout("main")
+	f := newFixture(t, r)
+	res := f.deploy(f.engine())
+
+	if res["seed"].Action != ActionFailed {
+		t.Errorf("branch named seed: got %+v, want reserved failure", res["seed"])
+	}
+	entries, err := os.ReadDir(f.basedir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "main" {
+			t.Errorf("unexpected basedir entry %q", e.Name())
+		}
+	}
+	if m := f.meta(f.seedDir(), 1); m.Branch != "main" || m.State != StateCurrent {
+		t.Errorf("seed metadata = %+v", m)
+	}
+}
+
+func TestIncrementalDeployNeverWritesSeedInodes(t *testing.T) {
+	r := newBranchedRemote(t)
+	if err := os.Symlink("a.pp", filepath.Join(r.dir, "site/role/manifests/link.pp")); err != nil {
+		t.Fatal(err)
+	}
+	r.commit(nil)
+	r.checkout("benvin/foo-bar")
+	gitT(t, r.dir, "merge", "--quiet", "main")
+	r.checkout("main")
+
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+	seed := slotDir(f.seedDir(), 1)
+	seedA := filepath.Join(seed, "site/role/manifests/a.pp")
+	seedB := filepath.Join(seed, "site/role/manifests/b.pp")
+	seedBInfo, err := os.Stat(seedB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r.checkout("benvin/foo-bar")
+	r.commit(map[string]string{
+		"site/role/manifests/a.pp":     "class role::a { notify { 'changed': } }\n",
+		"site/profile/manifests/c.pp":  "",
+		"data/common.yaml":             "",
+		"data/common.yaml/nested.yaml": "---\nnow: a dir\n",
+		"site/new.pp":                  "class new {}\n",
+	})
+	if err := os.Chmod(filepath.Join(r.dir, "site/role/manifests/b.pp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(r.dir, "site/role/manifests/link.pp")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("b.pp", filepath.Join(r.dir, "site/role/manifests/link.pp")); err != nil {
+		t.Fatal(err)
+	}
+	r.commit(nil)
+	r.checkout("main")
+
+	f.clock = f.clock.Add(time.Hour)
+	res := f.mustDeploy(e)
+	if res["benvin_foo_bar"].Action != ActionDeployed || res["benvin_foo_bar"].Slot != 2 {
+		t.Fatalf("branch result = %+v", res["benvin_foo_bar"])
+	}
+	if res["main"].Action != ActionUnchanged || res["seed/control"].Action != ActionUnchanged {
+		t.Errorf("main=%+v seed=%+v, want unchanged", res["main"], res["seed/control"])
+	}
+
+	if got := readFile(t, seedA); got != baseFiles["site/role/manifests/a.pp"] {
+		t.Errorf("seed a.pp modified through a hardlink: %q", got)
+	}
+	if fi, err := os.Stat(seedB); err != nil || fi.Mode() != seedBInfo.Mode() {
+		t.Errorf("seed b.pp mode changed: %v (was %v), err %v", fi.Mode(), seedBInfo.Mode(), err)
+	}
+	for _, p := range []string{"site/profile/manifests/c.pp", "data/common.yaml"} {
+		if got := readFile(t, filepath.Join(seed, p)); got != baseFiles[p] {
+			t.Errorf("seed %s = %q", p, got)
+		}
+	}
+	if got, _ := os.Readlink(filepath.Join(seed, "site/role/manifests/link.pp")); got != "a.pp" {
+		t.Errorf("seed symlink retargeted to %q", got)
+	}
+	f.assertClean(seed)
+
+	slot := f.slot("benvin_foo_bar", 2)
+	if f.target("benvin_foo_bar") != slot {
+		t.Fatalf("link = %s", f.target("benvin_foo_bar"))
+	}
+	if sameInode(t, seedA, filepath.Join(slot, "site/role/manifests/a.pp")) {
+		t.Error("changed file still shares the seed inode")
+	}
+	if got := readFile(t, filepath.Join(slot, "site/role/manifests/a.pp")); got != "class role::a { notify { 'changed': } }\n" {
+		t.Errorf("slot a.pp = %q", got)
+	}
+	if fi, err := os.Stat(filepath.Join(slot, "site/role/manifests/b.pp")); err != nil || fi.Mode().Perm()&0o100 == 0 {
+		t.Errorf("slot b.pp not executable: %v %v", fi, err)
+	}
+	if got, _ := os.Readlink(filepath.Join(slot, "site/role/manifests/link.pp")); got != "b.pp" {
+		t.Errorf("slot symlink = %q", got)
+	}
+	if exists(filepath.Join(slot, "site/profile/manifests/c.pp")) {
+		t.Error("deleted file still present in slot")
+	}
+	if got := readFile(t, filepath.Join(slot, "data/common.yaml/nested.yaml")); got != "---\nnow: a dir\n" {
+		t.Errorf("file->dir replacement = %q", got)
+	}
+	if !sameInode(t, filepath.Join(seed, "environment.conf"), filepath.Join(slot, "environment.conf")) {
+		t.Error("unchanged file not hardlinked from seed")
+	}
+	f.assertClean(slot)
+
+	old := f.meta(f.envDir("benvin_foo_bar"), 1)
+	if old.State != StateRetired || old.RetiredAt == nil || !old.RetiredAt.Equal(f.clock) {
+		t.Errorf("previous slot metadata = %+v", old)
+	}
+	if cur := f.meta(f.envDir("benvin_foo_bar"), 2); cur.State != StateCurrent || cur.SHA != r.sha("benvin/foo-bar") {
+		t.Errorf("new slot metadata = %+v", cur)
+	}
+}
+
+func TestSeedAdvancesFromPreviousSeed(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+	r.commit(map[string]string{"data/common.yaml": "---\nkey: new\n"})
+	res := f.mustDeploy(e)
+
+	if res["seed/control"].Slot != 2 || res["main"].Slot != 2 {
+		t.Fatalf("results = %+v", res)
+	}
+	seed1, seed2 := slotDir(f.seedDir(), 1), slotDir(f.seedDir(), 2)
+	if got := readFile(t, filepath.Join(seed1, "data/common.yaml")); got != baseFiles["data/common.yaml"] {
+		t.Errorf("old seed mutated: %q", got)
+	}
+	if !sameInode(t, filepath.Join(seed1, "Puppetfile"), filepath.Join(seed2, "Puppetfile")) {
+		t.Error("new seed not built from previous seed")
+	}
+	if !sameInode(t, filepath.Join(seed2, "data/common.yaml"), filepath.Join(f.slot("main", 2), "data/common.yaml")) {
+		t.Error("env not seeded from the refreshed seed")
+	}
+	if target, _ := os.Readlink(filepath.Join(f.seedDir(), "current")); target != seed2 {
+		t.Errorf("seed current = %s", target)
+	}
+	f.assertClean(seed2)
+	f.assertClean(f.slot("main", 2))
+}
+
+func TestUnchangedIsNoop(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+	before := readFile(t, metaPath(f.envDir("main"), 1))
+
+	f.clock = f.clock.Add(time.Hour)
+	res := f.mustDeploy(e)
+	for env, got := range res {
+		if got.Action != ActionUnchanged || got.Slot != 1 {
+			t.Errorf("%s: %+v, want unchanged slot 1", env, got)
+		}
+	}
+	if exists(f.slot("main", 2)) || exists(f.slot("benvin_foo_bar", 2)) {
+		t.Error("no-op deploy created a slot")
+	}
+	if after := readFile(t, metaPath(f.envDir("main"), 1)); after != before {
+		t.Errorf("metadata rewritten:\n%s\nvs\n%s", before, after)
+	}
+}
+
+func TestCrashBetweenMetadataAndSwap(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+
+	r.checkout("benvin/foo-bar")
+	sha := r.commit(map[string]string{"data/branch.yaml": "---\nbranch: 2\n"})
+	r.checkout("main")
+	crash := errors.New("crash")
+	e.beforeSwap = func(env string, _ int) error {
+		if env == "benvin_foo_bar" {
+			return crash
+		}
+		return nil
+	}
+	res := f.deploy(e)
+	if !errors.Is(res["benvin_foo_bar"].Err, crash) {
+		t.Fatalf("result = %+v", res["benvin_foo_bar"])
+	}
+	if f.meta(f.envDir("benvin_foo_bar"), 2).State != StateCurrent || f.target("benvin_foo_bar") != f.slot("benvin_foo_bar", 1) {
+		t.Fatal("expected metadata ahead of the link after the crash")
+	}
+
+	f.clock = f.clock.Add(time.Minute)
+	st, err := e.reconcile(envRef{name: "benvin_foo_bar", dir: f.envDir("benvin_foo_bar"), link: f.link("benvin_foo_bar")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.current != 1 {
+		t.Errorf("reconcile current = %d, want the linked slot 1", st.current)
+	}
+	if m := f.meta(f.envDir("benvin_foo_bar"), 2); m.State != StateRetired || m.RetiredAt == nil {
+		t.Errorf("unlinked slot metadata = %+v, want retired", m)
+	}
+	if m := f.meta(f.envDir("benvin_foo_bar"), 1); m.State != StateCurrent || m.RetiredAt != nil {
+		t.Errorf("linked slot metadata = %+v, want current", m)
+	}
+
+	e.beforeSwap = nil
+	res = f.mustDeploy(e)
+	if got := res["benvin_foo_bar"]; got.Action != ActionRestored || got.Slot != 2 {
+		t.Errorf("result = %+v, want restored slot 2", got)
+	}
+	if exists(f.slot("benvin_foo_bar", 3)) {
+		t.Error("rebuilt instead of swapping in the already built slot")
+	}
+	if f.target("benvin_foo_bar") != f.slot("benvin_foo_bar", 2) {
+		t.Errorf("link = %s", f.target("benvin_foo_bar"))
+	}
+	if m := f.meta(f.envDir("benvin_foo_bar"), 2); m.State != StateCurrent || m.RetiredAt != nil || m.SHA != sha {
+		t.Errorf("slot 2 metadata = %+v", m)
+	}
+	if m := f.meta(f.envDir("benvin_foo_bar"), 1); m.State != StateRetired {
+		t.Errorf("slot 1 metadata = %+v", m)
+	}
+}
+
+func TestManualRelinkIsTruth(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+	r.commit(map[string]string{"x.pp": "x\n"})
+	f.mustDeploy(e)
+
+	if err := swapLink(f.link("main"), f.slot("main", 1)); err != nil {
+		t.Fatal(err)
+	}
+	r.commit(map[string]string{"y.pp": "y\n"})
+	e.beforeSwap = func(env string, _ int) error {
+		if env == "main" {
+			if m := f.meta(f.envDir("main"), 2); m.State != StateRetired {
+				t.Errorf("slot 2 metadata before swap = %+v, want retired after relink", m)
+			}
+		}
+		return nil
+	}
+	res := f.mustDeploy(e)
+	if res["main"].Slot != 3 || f.target("main") != f.slot("main", 3) {
+		t.Errorf("result = %+v link = %s", res["main"], f.target("main"))
+	}
+}
+
+func TestFailedBuildLeavesNoMetadataAndSkipsSlot(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	fail := true
+	step := func(_ context.Context, b *Build) error {
+		if fail && b.Env == "benvin_foo_bar" {
+			return errors.New("hook failed")
+		}
+		return nil
+	}
+	e := f.engine(WithSteps(step))
+	res := f.deploy(e)
+	if res["benvin_foo_bar"].Action != ActionFailed || res["main"].Action != ActionDeployed {
+		t.Fatalf("results = %+v", res)
+	}
+	if !exists(f.slot("benvin_foo_bar", 1)) {
+		t.Fatal("failed slot dir should be left for gc")
+	}
+	if exists(metaPath(f.envDir("benvin_foo_bar"), 1)) || exists(f.link("benvin_foo_bar")) {
+		t.Fatal("failed build wrote metadata or a link")
+	}
+
+	fail = false
+	res = f.mustDeploy(e)
+	if got := res["benvin_foo_bar"]; got.Action != ActionDeployed || got.Slot != 2 {
+		t.Errorf("result = %+v, want deployed slot 2", got)
+	}
+	if f.target("benvin_foo_bar") != f.slot("benvin_foo_bar", 2) {
+		t.Errorf("link = %s", f.target("benvin_foo_bar"))
+	}
+	if exists(metaPath(f.envDir("benvin_foo_bar"), 1)) {
+		t.Error("failed slot gained metadata")
+	}
+}
+
+func TestDeletedBranchIsUnlinkedAndRetired(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+
+	gitT(t, r.dir, "branch", "-D", "benvin/foo-bar")
+	f.clock = f.clock.Add(time.Hour)
+	res := f.mustDeploy(e)
+	if res["benvin_foo_bar"].Action != ActionRemoved {
+		t.Errorf("result = %+v", res["benvin_foo_bar"])
+	}
+	if exists(f.link("benvin_foo_bar")) {
+		t.Error("link not removed")
+	}
+	if m := f.meta(f.envDir("benvin_foo_bar"), 1); m.State != StateRetired || !m.RetiredAt.Equal(f.clock) {
+		t.Errorf("metadata = %+v", m)
+	}
+	if !exists(f.slot("benvin_foo_bar", 1)) {
+		t.Error("slot dir removed; that is gc's job")
+	}
+	if f.target("main") != f.slot("main", 1) {
+		t.Error("unrelated env disturbed")
+	}
+	if res := f.mustDeploy(e); res["benvin_foo_bar"].Action != "" {
+		t.Errorf("already removed env reported again: %+v", res["benvin_foo_bar"])
+	}
+}
+
+func TestDanglingLinkRebuilds(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+	if err := os.RemoveAll(f.slot("main", 1)); err != nil {
+		t.Fatal(err)
+	}
+	res := f.mustDeploy(e)
+	if got := res["main"]; got.Action != ActionDeployed || got.Slot != 2 {
+		t.Errorf("result = %+v, want rebuild into slot 2", got)
+	}
+	if f.target("main") != f.slot("main", 2) {
+		t.Errorf("link = %s", f.target("main"))
+	}
+	if m := f.meta(f.envDir("main"), 1); m.State != StateRetired {
+		t.Errorf("slot 1 metadata = %+v", m)
+	}
+}
+
+func TestDeploySelectedOnly(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	e := f.engine()
+	res := f.mustDeploy(e, "benvin_foo_bar")
+	if res["benvin_foo_bar"].Action != ActionDeployed || res["seed/control"].Action != ActionDeployed {
+		t.Errorf("results = %+v", res)
+	}
+	if _, ok := res["main"]; ok || exists(f.link("main")) {
+		t.Error("unselected env deployed")
+	}
+	if _, err := e.Deploy(context.Background(), []string{"nope"}); err == nil {
+		t.Error("unknown env accepted")
+	}
+}
+
+func TestBasedirDirectoryIsNotReplaced(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	f := newFixture(t, r)
+	if err := os.MkdirAll(filepath.Join(f.link("main"), "keep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := f.deploy(f.engine())
+	if !errors.Is(res["main"].Err, ErrNotSymlink) {
+		t.Errorf("result = %+v", res["main"])
+	}
+	if !exists(filepath.Join(f.link("main"), "keep")) {
+		t.Error("existing directory clobbered")
+	}
+}
+
+func TestBranchCollision(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	gitT(t, r.dir, "branch", "a/b")
+	gitT(t, r.dir, "branch", "a-b")
+	f := newFixture(t, r)
+	res := f.deploy(f.engine())
+	if res["a_b"].Action != ActionFailed || exists(f.link("a_b")) {
+		t.Errorf("collision result = %+v", res["a_b"])
+	}
+	if res["main"].Action != ActionDeployed {
+		t.Errorf("main = %+v", res["main"])
+	}
+}
+
+func TestStatus(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+	r.commit(map[string]string{"z.pp": "z\n"})
+	f.mustDeploy(e)
+
+	rows, err := e.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]StatusRow{}
+	for _, row := range rows {
+		got[fmt.Sprintf("%s#%d", row.Env, row.Slot)] = row
+	}
+	if row := got["main#1"]; row.State != "retired" || row.Target != "" {
+		t.Errorf("main#1 = %+v", row)
+	}
+	if row := got["main#2"]; row.State != "current" || row.Target != f.slot("main", 2) || row.SHA != r.sha("main") {
+		t.Errorf("main#2 = %+v", row)
+	}
+	if row := got["seed/control#2"]; row.State != "current" || row.Target != slotDir(f.seedDir(), 2) {
+		t.Errorf("seed/control#2 = %+v", row)
+	}
+	if len(rows) != 5 {
+		t.Errorf("rows = %+v", rows)
+	}
+}

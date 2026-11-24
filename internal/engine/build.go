@@ -1,0 +1,192 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+)
+
+// Build describes a slot under construction. Steps run after the checkout and
+// before metadata is written; any error abandons the slot.
+type Build struct {
+	Env     string
+	Branch  string
+	Source  string
+	SHA     string
+	Slot    int
+	Dir     string
+	SeedDir string
+}
+
+type BuildStep func(ctx context.Context, b *Build) error
+
+func (e *Engine) build(ctx context.Context, c *cache, b *Build) error {
+	if err := c.addWorktree(ctx, b.Dir, b.SHA); err != nil {
+		return err
+	}
+	if b.SeedDir != "" {
+		if err := linkTree(ctx, b.SeedDir, b.Dir, e.cfg.G10kng.Workers); err != nil {
+			return fmt.Errorf("hardlink from seed: %w", err)
+		}
+		if err := copySeedIndex(b.SeedDir, b.Dir); err != nil {
+			return fmt.Errorf("copy seed index: %w", err)
+		}
+	}
+	// With the seed's stat-clean index in place, --reset -u rewrites only the
+	// paths that differ; git unlinks each one and creates it O_EXCL, so the
+	// inodes shared with the seed are never written.
+	if _, err := runGit(ctx, b.Dir, "read-tree", "--reset", "-u", "HEAD"); err != nil {
+		return err
+	}
+	for _, step := range e.steps {
+		if err := step(ctx, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copySeedIndex(seedDir, dstDir string) error {
+	src, err := worktreeGitDir(seedDir)
+	if err != nil {
+		return err
+	}
+	dst, err := worktreeGitDir(dstDir)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Join(src, "index"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dst, "index"), data, 0o644)
+}
+
+// linkTree hardlinks every file under src (except its top-level .git) into
+// dst. Directories are created fresh so each slot owns its own dirents.
+func linkTree(ctx context.Context, src, dst string, workers int) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type job struct{ src, dst string }
+	jobs := make(chan job, 4096)
+	var (
+		wg       sync.WaitGroup
+		once     sync.Once
+		firstErr error
+	)
+	fail := func(err error) {
+		once.Do(func() { firstErr = err; cancel() })
+	}
+	for range max(workers, 1) {
+		wg.Go(func() {
+			for j := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				if err := linkFile(j.src, j.dst); err != nil {
+					fail(err)
+				}
+			}
+		})
+	}
+	type dirMode struct {
+		path string
+		mode fs.FileMode
+	}
+	var dirs []dirMode
+	walkErr := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if rel == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if err := os.Mkdir(target, 0o700); err != nil {
+				return err
+			}
+			dirs = append(dirs, dirMode{target, info.Mode() & (fs.ModePerm | fs.ModeSetgid | fs.ModeSticky)})
+			return nil
+		}
+		select {
+		case jobs <- job{p, target}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	if walkErr != nil {
+		return walkErr
+	}
+	for _, d := range dirs {
+		if err := os.Chmod(d.path, d.mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func linkFile(src, dst string) error {
+	err := os.Link(src, dst)
+	if errors.Is(err, syscall.EMLINK) {
+		return copyFile(src, dst)
+	}
+	return err
+}
+
+func copyFile(src, dst string) error {
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		target, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(target, dst)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fi.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
