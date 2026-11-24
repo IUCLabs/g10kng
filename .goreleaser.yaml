@@ -29,7 +29,7 @@ nfpms:
     package_name: g10kng
     # g10kng-<version>-1.x86_64.rpm
     file_name_template: "{{ .ConventionalFileName }}"
-    vendor: myorg
+    vendor: IUCLabs
     homepage: https://github.com/IUCLabs/g10kng
     maintainer: Ben Vincent <12552114+neoloc@users.noreply.github.com>
     description: Atomic slot-based r10k replacement for Puppet environments

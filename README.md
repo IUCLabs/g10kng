@@ -23,7 +23,7 @@ g10kng gc                remove expired retired slots and failed builds
 Standard r10k keys (`cachedir`, `sources.<name>.remote|basedir|prefix`,
 `forge.baseurl`) are honoured, with or without Ruby-symbol (`:key:`) spelling;
 other r10k keys are ignored. g10kng settings live in their own block, where
-unknown keys are rejected:
+unknown keys are rejected. `cachedir` defaults to `<data_dir>/.cache`.
 
 ```yaml
 sources:
@@ -32,8 +32,8 @@ sources:
     basedir: /etc/puppetlabs/code/environments
 g10kng:
   data_dir: /data/g10kng       # default
-  retired_retention: 1h        # default
-  workers: 8                   # default
+  retired_retention: 1h        # default; 0 also means default
+  workers: 8                   # default; must be >= 1
   pre_hooks: []                # run before Puppetfile modules deploy
   post_hooks:                  # run after modules, before the swap
     - name: generate-types
@@ -49,6 +49,10 @@ g10kng:
 
 Hooks must only create new files: slots share inodes with the seed slot, so an
 in-place edit would corrupt the seed and sibling slots.
+
+Sources are processed in the order they are declared. Sources may share a
+`basedir` only with distinct prefixes, otherwise their environment names would
+collide.
 
 Environment names are the branch with every non-word character replaced by `_`
 (`benvin/foo-bar` -> `benvin_foo_bar`), prefixed with `<prefix>_` when the
