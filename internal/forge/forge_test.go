@@ -51,6 +51,69 @@ func TestTarballChecksumMismatch(t *testing.T) {
 	}
 }
 
+func TestTarballWithoutChecksumFails(t *testing.T) {
+	srv := forgetest.New(t)
+	srv.Add("acme-app", "1.0.0", forgetest.Module(t, "acme-app", "1.0.0", map[string]string{"a": "b"}))
+	srv.OmitChecksum("acme-app", "1.0.0")
+	c := client(t, srv.URL)
+	if _, err := c.Tarball(context.Background(), "acme-app", "1.0.0"); err == nil || !strings.Contains(err.Error(), "no file_sha256 or file_md5") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := srv.Hits("/v3/files/acme-app-1.0.0.tar.gz"); n != 0 {
+		t.Errorf("downloaded an unverifiable tarball %d times", n)
+	}
+}
+
+func TestTarballSizeCap(t *testing.T) {
+	old := MaxExtractBytes
+	MaxExtractBytes = 16
+	t.Cleanup(func() { MaxExtractBytes = old })
+	srv := forgetest.New(t)
+	srv.Add("acme-app", "1.0.0", forgetest.Module(t, "acme-app", "1.0.0", map[string]string{"a": "b"}))
+	c := client(t, srv.URL)
+	if _, err := c.Tarball(context.Background(), "acme-app", "1.0.0"); err == nil || !strings.Contains(err.Error(), "larger than 16 bytes") {
+		t.Fatalf("err = %v", err)
+	}
+	entries, _ := os.ReadDir(c.CacheDir)
+	if len(entries) != 0 {
+		t.Errorf("cache kept %d entries after an oversized download", len(entries))
+	}
+}
+
+func TestInvalidVersionsRejected(t *testing.T) {
+	srv := forgetest.New(t)
+	srv.Add("acme-app", "1.0.0", nil)
+	srv.SetCurrent("acme-app", "../../x")
+	c := client(t, srv.URL)
+	if _, err := c.Latest(context.Background(), "acme-app"); err == nil || !strings.Contains(err.Error(), "invalid current release") {
+		t.Fatalf("Latest err = %v", err)
+	}
+	if _, err := c.Tarball(context.Background(), "acme-app", "../../x"); err == nil || !strings.Contains(err.Error(), "invalid version") {
+		t.Fatalf("Tarball err = %v", err)
+	}
+	if n := srv.Hits("/v3/releases/acme-app-../../x"); n != 0 {
+		t.Errorf("queried the API with an invalid version")
+	}
+}
+
+func TestSameForge(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"forge.puppetlabs.com", "https://forgeapi.puppet.com", true},
+		{"https://forgeapi.puppetlabs.com", "https://forgeapi.puppet.com/", true},
+		{"FORGE.puppet.com", "https://forgeapi.puppet.com", true},
+		{"https://forge.example.com", "https://u:p@forge.example.com/", true},
+		{"forge.example.com", "https://forgeapi.puppet.com", false},
+		{"forge.puppetlabs.com", "https://artifacts.example.com/forge", false},
+	} {
+		if got := SameForge(c.a, c.b); got != c.want {
+			t.Errorf("SameForge(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
 func TestErrorsOmitBaseURL(t *testing.T) {
 	srv := forgetest.New(t)
 	_, notFound := client(t, strings.Replace(srv.URL, "http://", "http://user:s3cret@", 1)).Tarball(context.Background(), "acme-missing", "1.0.0")
@@ -99,6 +162,8 @@ func TestExtract(t *testing.T) {
 		forgetest.Entry{Name: "acme-app-1.0.0/manifests/init.pp", Body: "class app {}\n", Mode: 0o600},
 		forgetest.Entry{Name: "acme-app-1.0.0/bin/run", Body: "#!/bin/sh\n", Mode: 0o700},
 		forgetest.Entry{Name: "acme-app-1.0.0/manifests/alias.pp", Type: tar.TypeSymlink, Linkname: "init.pp"},
+		forgetest.Entry{Name: "acme-app-1.0.0/lib", Type: tar.TypeSymlink, Linkname: "manifests"},
+		forgetest.Entry{Name: "acme-app-1.0.0/bin/up", Type: tar.TypeSymlink, Linkname: "../lib/../manifests/./init.pp"},
 		forgetest.Entry{Name: "acme-app-1.0.0/README", Type: tar.TypeLink, Linkname: "acme-app-1.0.0/manifests/init.pp"},
 	)
 	dst := filepath.Join(t.TempDir(), "app")
@@ -113,6 +178,9 @@ func TestExtract(t *testing.T) {
 		if err != nil || fi.Mode().Perm() != want {
 			t.Errorf("%s mode = %v, %v; want %v", p, fi.Mode().Perm(), err, want)
 		}
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "bin/up")); err != nil || string(b) != "class app {}\n" {
+		t.Errorf("bin/up = %q, %v", b, err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dst, "README")); string(b) != "class app {}\n" {
 		t.Errorf("README = %q", b)
@@ -132,6 +200,15 @@ func TestExtractRejectsUnsafeEntries(t *testing.T) {
 		{"bare file", []forgetest.Entry{{Name: "evil", Body: "x"}}, "not inside a top-level directory"},
 		{"symlink absolute", []forgetest.Entry{top, {Name: "m-1/l", Type: tar.TypeSymlink, Linkname: "/etc/passwd"}}, "points outside"},
 		{"symlink escape", []forgetest.Entry{top, {Name: "m-1/a/l", Type: tar.TypeSymlink, Linkname: "../../x"}}, "points outside"},
+		{"chained symlink escape", []forgetest.Entry{top,
+			{Name: "m-1/s1", Type: tar.TypeSymlink, Linkname: "."},
+			{Name: "m-1/s2", Type: tar.TypeSymlink, Linkname: "s1/.."}}, "points outside"},
+		{"later link redirects earlier", []forgetest.Entry{top,
+			{Name: "m-1/s2", Type: tar.TypeSymlink, Linkname: "s1/.."},
+			{Name: "m-1/s1", Type: tar.TypeSymlink, Linkname: "."}}, "points outside"},
+		{"symlink loop", []forgetest.Entry{top,
+			{Name: "m-1/a", Type: tar.TypeSymlink, Linkname: "b"},
+			{Name: "m-1/b", Type: tar.TypeSymlink, Linkname: "a"}}, "points outside"},
 		{"write through symlink", []forgetest.Entry{top, {Name: "m-1/d", Type: tar.TypeSymlink, Linkname: "."}, {Name: "m-1/d/x", Body: "x"}}, "below a symlink"},
 		{"hardlink escape", []forgetest.Entry{top, {Name: "m-1/h", Type: tar.TypeLink, Linkname: "../etc/passwd"}}, "points outside"},
 		{"duplicate file", []forgetest.Entry{top, {Name: "m-1/x", Body: "a"}, {Name: "m-1/x", Body: "b"}}, "file exists"},

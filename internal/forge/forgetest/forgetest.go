@@ -78,11 +78,13 @@ type Server struct {
 	releases map[string][]byte
 	latest   map[string]string
 	badSum   map[string]bool
+	noSum    map[string]bool
+	current  map[string]string
 	hits     map[string]int
 }
 
 func New(t testing.TB) *Server {
-	s := &Server{releases: map[string][]byte{}, latest: map[string]string{}, badSum: map[string]bool{}, hits: map[string]int{}}
+	s := &Server{releases: map[string][]byte{}, latest: map[string]string{}, badSum: map[string]bool{}, noSum: map[string]bool{}, current: map[string]string{}, hits: map[string]int{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.Close)
 	return s
@@ -103,6 +105,20 @@ func (s *Server) CorruptChecksum(slug, version string) {
 	s.badSum[slug+"-"+version] = true
 }
 
+// OmitChecksum makes the API advertise no digest for a release.
+func (s *Server) OmitChecksum(slug, version string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noSum[slug+"-"+version] = true
+}
+
+// SetCurrent overrides the version the module API reports as current.
+func (s *Server) SetCurrent(slug, version string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.current[slug] = version
+}
+
 // Hits counts requests to path.
 func (s *Server) Hits(path string) int {
 	s.mu.Lock()
@@ -116,7 +132,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.hits[r.URL.Path]++
 	switch {
 	case strings.HasPrefix(r.URL.Path, "/v3/modules/"):
-		v, ok := s.latest[strings.TrimPrefix(r.URL.Path, "/v3/modules/")]
+		slug := strings.TrimPrefix(r.URL.Path, "/v3/modules/")
+		v, ok := s.latest[slug]
+		if cur, set := s.current[slug]; set {
+			v, ok = cur, true
+		}
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -134,7 +154,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		if s.badSum[name] {
 			digest = strings.Repeat("0", 64)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"file_uri": "/v3/files/" + name + ".tar.gz", "file_sha256": digest})
+		rel := map[string]string{"file_uri": "/v3/files/" + name + ".tar.gz", "file_sha256": digest}
+		if s.noSum[name] {
+			delete(rel, "file_sha256")
+		}
+		_ = json.NewEncoder(w).Encode(rel)
 	case strings.HasPrefix(r.URL.Path, "/v3/files/"):
 		data, ok := s.releases[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v3/files/"), ".tar.gz")]
 		if !ok {

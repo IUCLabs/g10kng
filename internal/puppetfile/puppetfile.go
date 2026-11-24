@@ -82,6 +82,9 @@ var (
 	versionStr = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+-]*$`)
 )
 
+// ValidVersion reports whether v is a well-formed module version.
+func ValidVersion(v string) bool { return versionStr.MatchString(v) }
+
 type value struct {
 	kind tokenKind
 	text string
@@ -130,6 +133,9 @@ func Parse(src string) (*Puppetfile, error) {
 			s, err := singleString(t, args, seenDir)
 			if err != nil {
 				return nil, err
+			}
+			if len(pf.Modules) > 0 {
+				return nil, &Error{Line: t.line, Msg: "moduledir must come before any mod"}
 			}
 			if err := checkRelPath(s); err != nil {
 				return nil, &Error{Line: t.line, Msg: "moduledir " + err.Error()}
