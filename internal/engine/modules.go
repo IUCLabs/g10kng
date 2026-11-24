@@ -102,6 +102,10 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 		return err
 	}
 
+	if err := checkUntracked(ctx, b.Dir, pf, recs); err != nil {
+		return err
+	}
+
 	want := map[string]bool{}
 	for _, r := range recs {
 		want[r.Path] = true
@@ -135,6 +139,33 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 	}
 	b.Modules = recs
 	return nil
+}
+
+// checkUntracked refuses module dirs holding control-repo content: replacing
+// them would drop tracked files while the metadata still names the commit.
+func checkUntracked(ctx context.Context, slot string, pf *puppetfile.Puppetfile, recs []ModuleRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	args := []string{"ls-files", "-z", "--"}
+	for _, r := range recs {
+		args = append(args, ":(literal)"+r.Path)
+	}
+	out, err := runGit(ctx, slot, args...)
+	if err != nil {
+		return err
+	}
+	tracked, _, _ := strings.Cut(out, "\x00")
+	if tracked == "" {
+		return nil
+	}
+	for i, r := range recs {
+		if tracked == r.Path || strings.HasPrefix(tracked, r.Path+"/") {
+			m := pf.Modules[i]
+			return fmt.Errorf("module %s (Puppetfile line %d): %s holds %s tracked by the control repository", m.Name, m.Line, r.Path, tracked)
+		}
+	}
+	return fmt.Errorf("module dir holds %s tracked by the control repository", tracked)
 }
 
 func readPuppetfile(read func() ([]byte, error)) (*puppetfile.Puppetfile, error) {
@@ -227,12 +258,15 @@ func (e *Engine) eachModule(ctx context.Context, idx []int, fn func(context.Cont
 		once     sync.Once
 		firstErr error
 	)
+loop:
 	for _, i := range idx {
 		select {
 		case e.modSem <- struct{}{}:
 		case <-ctx.Done():
+			break loop
 		}
 		if ctx.Err() != nil {
+			<-e.modSem
 			break
 		}
 		wg.Go(func() {

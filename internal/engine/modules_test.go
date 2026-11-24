@@ -2,6 +2,8 @@ package engine
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -345,5 +347,51 @@ func TestPuppetfileForgeMismatchWarns(t *testing.T) {
 				t.Errorf("warned = %v, want %v; log:\n%s", got, c.warn, buf.String())
 			}
 		})
+	}
+}
+
+func TestEachModuleReleasesSemaphoreOnError(t *testing.T) {
+	e := &Engine{modSem: make(chan struct{}, 4)}
+	idx := make([]int, 64)
+	for i := range idx {
+		idx[i] = i
+	}
+	for range 200 {
+		err := e.eachModule(context.Background(), idx, func(context.Context, int) error { return errors.New("boom") })
+		if err == nil {
+			t.Fatal("eachModule swallowed the error")
+		}
+		if n := len(e.modSem); n != 0 {
+			t.Fatalf("%d semaphore slots leaked", n)
+		}
+	}
+}
+
+func TestModuleDirOverlappingTrackedPathFailsSlot(t *testing.T) {
+	f, srv := moduleFixture(t, "mod 'acme-app', '1.0.0'\n")
+	publish(t, srv, "acme-app", "1.0.0")
+	for _, c := range []struct{ branch, puppetfile, file string }{
+		{"under_moduledir", "mod 'acme-app', '1.0.0'\n", "modules/app/README"},
+		{"install_path", "mod 'acme-app', '1.0.0'\nmod 'acme-x', '1.0.0', :install_path => 'site'\n", "site/x"},
+	} {
+		f.remote.checkout("-b", c.branch)
+		f.remote.commit(map[string]string{"Puppetfile": c.puppetfile, c.file: "tracked\n"})
+		f.remote.checkout("main")
+	}
+	publish(t, srv, "acme-x", "1.0.0")
+	res := f.deploy(f.engine(WithModules()))
+	for env, want := range map[string]string{
+		"under_moduledir": "module app (Puppetfile line 1): modules/app holds modules/app/README tracked",
+		"install_path":    "module x (Puppetfile line 2): site/x holds site/x tracked",
+	} {
+		if r := res[env]; r.Action != ActionFailed || !strings.Contains(r.Err.Error(), want) {
+			t.Errorf("%s: %+v", env, r)
+		}
+		if exists(metaPath(f.envDir(env), 1)) || exists(f.link(env)) {
+			t.Errorf("%s: overlapping module produced metadata or a link", env)
+		}
+	}
+	if res["main"].Action != ActionDeployed {
+		t.Errorf("main: %+v", res["main"])
 	}
 }

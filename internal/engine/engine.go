@@ -494,7 +494,7 @@ func (e *Engine) ownedByFetched(dir string, failedSources map[string]bool) bool 
 const tmpLinkSuffix = ".g10kng-tmp"
 
 // removeStaleTmp deletes temporary links a crash left between creating them
-// and renaming them over the real link.
+// and renaming them over the real link, and module export dirs it orphaned.
 func (e *Engine) removeStaleTmp() []Result {
 	dirs := e.basedirs()
 	for _, src := range e.cfg.Sources {
@@ -521,6 +521,21 @@ func (e *Engine) removeStaleTmp() []Result {
 			}
 			e.log.Info("removed stale temporary link", "path", filepath.Join(dir, name))
 		}
+	}
+	entries, err := os.ReadDir(e.cfg.CacheDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), exportTmpPrefix) {
+			continue
+		}
+		p := filepath.Join(e.cfg.CacheDir, ent.Name())
+		if err := os.RemoveAll(p); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		e.log.Info("removed stale export dir", "path", p)
 	}
 	if len(errs) == 0 {
 		return nil

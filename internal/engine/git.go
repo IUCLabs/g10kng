@@ -280,10 +280,12 @@ func (c *cache) commit(ctx context.Context, rev string) string {
 	return strings.TrimSpace(out)
 }
 
+const exportTmpPrefix = ".export-"
+
 // export writes the tree of sha into dst through a throwaway index, so the
 // module gets fresh files and no git metadata.
 func (c *cache) export(ctx context.Context, sha, dst string) error {
-	tmp, err := os.MkdirTemp(filepath.Dir(c.dir), ".export-")
+	tmp, err := os.MkdirTemp(filepath.Dir(c.dir), exportTmpPrefix+"*")
 	if err != nil {
 		return err
 	}
