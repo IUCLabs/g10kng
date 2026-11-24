@@ -289,8 +289,15 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("sources: at least one source is required"))
 	}
 	owners := map[[2]string]string{}
-	for _, s := range c.Sources {
-		key := [2]string{filepath.Clean(s.Basedir), s.Prefix}
+	for i, s := range c.Sources {
+		dir := filepath.Clean(s.Basedir)
+		for _, o := range c.Sources[:i] {
+			od := filepath.Clean(o.Basedir)
+			if isWithin(dir, od) || isWithin(od, dir) {
+				errs = append(errs, fmt.Errorf("sources.%s: basedir %q is nested with basedir %q of sources.%s", s.Name, s.Basedir, o.Basedir, o.Name))
+			}
+		}
+		key := [2]string{dir, SanitizeEnvName(s.Prefix)}
 		if other, ok := owners[key]; ok {
 			errs = append(errs, fmt.Errorf("sources.%s: shares basedir %q and prefix %q with sources.%s, so environment names would collide", s.Name, s.Basedir, s.Prefix, other))
 		} else {
@@ -302,6 +309,9 @@ func (c *Config) Validate() error {
 		if !filepath.IsAbs(s.Basedir) {
 			errs = append(errs, fmt.Errorf("sources.%s.basedir must be absolute, got %q", s.Name, s.Basedir))
 		}
+	}
+	if !filepath.IsAbs(c.CacheDir) {
+		errs = append(errs, fmt.Errorf("cachedir must be absolute, got %q", c.CacheDir))
 	}
 	if !filepath.IsAbs(g.DataDir) {
 		errs = append(errs, fmt.Errorf("g10kng.data_dir must be absolute, got %q", g.DataDir))
@@ -345,4 +355,15 @@ func (c *Config) Validate() error {
 	}
 	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	return errors.Join(errs...)
+}
+
+// isWithin reports whether dir lies strictly inside parent; both must be clean.
+func isWithin(dir, parent string) bool {
+	if dir == parent {
+		return false
+	}
+	if !strings.HasSuffix(parent, string(filepath.Separator)) {
+		parent += string(filepath.Separator)
+	}
+	return strings.HasPrefix(dir, parent)
 }

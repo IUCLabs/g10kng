@@ -152,6 +152,10 @@ func TestParseErrors(t *testing.T) {
 		{"shared basedir without prefix", "sources:\n  a:\n    remote: r\n  b:\n    remote: s\n", []string{`sources.b: shares basedir "/etc/puppetlabs/code/environments" and prefix "" with sources.a`}},
 		{"shared basedir same prefix", "sources:\n  a:\n    remote: r\n    basedir: /e/\n    prefix: x\n  b:\n    remote: s\n    basedir: /e\n    prefix: x\n", []string{`sources.b: shares basedir "/e" and prefix "x" with sources.a`}},
 		{"prefix true matches named prefix", "sources:\n  a:\n    remote: r\n    prefix: true\n  b:\n    remote: s\n    prefix: a\n", []string{`sources.b: shares basedir "/etc/puppetlabs/code/environments" and prefix "a" with sources.a`}},
+		{"prefixes collide after sanitising", "sources:\n  a:\n    remote: r\n    basedir: /e\n    prefix: a-b\n  b:\n    remote: s\n    basedir: /e\n    prefix: a_b\n", []string{`sources.b: shares basedir "/e" and prefix "a_b" with sources.a`}},
+		{"nested basedir", "sources:\n  a:\n    remote: r\n    basedir: /e\n  b:\n    remote: s\n    basedir: /e/sub/\n", []string{`sources.b: basedir "/e/sub/" is nested with basedir "/e" of sources.a`}},
+		{"basedir under root", "sources:\n  a:\n    remote: r\n    basedir: /e\n  b:\n    remote: s\n    basedir: /\n", []string{`sources.b: basedir "/" is nested with basedir "/e" of sources.a`}},
+		{"relative cachedir", minimal + "cachedir: rel\n", []string{`cachedir must be absolute, got "rel"`}},
 		{"relative data_dir", minimal + "g10kng:\n  data_dir: data\n", []string{"data_dir must be absolute"}},
 		{"hook without name or command", minimal + "g10kng:\n  pre_hooks:\n    - timeout: 1m\n", []string{"pre_hooks[0].name is required", "pre_hooks[0].command is required"}},
 		{"duplicate hook names", minimal + "g10kng:\n  pre_hooks:\n    - {name: a, command: [x]}\n  post_hooks:\n    - {name: a, command: [y]}\n", []string{`post_hooks[0]: duplicate hook name "a"`}},
@@ -217,6 +221,12 @@ sources:
 	}
 	if len(cfg.Sources) != 3 {
 		t.Errorf("sources = %+v", cfg.Sources)
+	}
+}
+
+func TestParseSiblingBasedirsWithSharedPrefix(t *testing.T) {
+	if _, err := Parse([]byte("sources:\n  a:\n    remote: r\n    basedir: /e\n  b:\n    remote: s\n    basedir: /ee\n")); err != nil {
+		t.Fatalf("sibling basedirs sharing a string prefix should be allowed: %v", err)
 	}
 }
 
