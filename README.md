@@ -120,8 +120,8 @@ flush is logged as a warning and never fails the deploy.
 ## Puppetfile modules
 
 Each slot's `Puppetfile` is parsed without Ruby: `forge`, `moduledir` and
-`mod` with `=>` or `key:` options, over multiple lines. Anything else fails
-the slot with the offending line.
+`mod` with `=>` or `key:` options, over multiple lines. `moduledir` must
+precede every `mod`. Anything else fails the slot with the offending line.
 
 ```ruby
 moduledir 'external_modules'                 # relative to the environment
@@ -133,12 +133,16 @@ mod 'hiera', git: 'https://git.example.com/hiera.git',
 
 Git modules take one of `:ref`, `:tag`, `:branch` or `:commit` (default: the
 remote's default branch) plus `:install_path`; they are exported from a bare
-cache without `.git`. Forge modules download from `forge.baseurl` (the
-Puppetfile's `forge` line is ignored), are cached under
-`<cachedir>/forge/` and verified against the API's checksum. A Forge module
+cache without `.git`. Forge modules download from `forge.baseurl`, which
+wins over the Puppetfile's `forge` line; a differing host logs a warning
+(`forge.puppetlabs.com`, `forgeapi.puppetlabs.com` and `forgeapi.puppet.com`
+count as one). Releases are cached under `<cachedir>/forge/` and must match
+the sha256 (else md5) the API advertises; a release with neither, or larger
+than the unpack cap, fails. A Forge module
 without a version keeps the version it already has and only resolves the
-latest release when new. Tarball entries escaping the module, absolute paths
-and device files are rejected.
+latest release when new. Tarball entries escaping the module, symlinks
+resolving outside it (through earlier links too), absolute paths and device
+files are rejected.
 
 Every slot records its resolved modules in its metadata. A module resolving
 the same as in the seed stays hardlinked; changed and new ones are unlinked

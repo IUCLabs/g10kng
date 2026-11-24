@@ -17,6 +17,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/IUCLabs/g10kng/internal/puppetfile"
 )
 
 const maxJSON = 4 << 20
@@ -45,15 +47,22 @@ func (c *Client) Latest(ctx context.Context, slug string) (string, error) {
 	if err := c.getJSON(ctx, "/v3/modules/"+url.PathEscape(slug), &mod); err != nil {
 		return "", fmt.Errorf("forge: module %s: %w", slug, err)
 	}
-	if mod.CurrentRelease.Version == "" {
+	v := mod.CurrentRelease.Version
+	if v == "" {
 		return "", fmt.Errorf("forge: module %s has no current release", slug)
 	}
-	return mod.CurrentRelease.Version, nil
+	if !puppetfile.ValidVersion(v) {
+		return "", fmt.Errorf("forge: module %s has invalid current release %q", slug, v)
+	}
+	return v, nil
 }
 
 // Tarball returns the path of the cached release tarball, downloading and
 // verifying it first when it is not cached yet.
 func (c *Client) Tarball(ctx context.Context, slug, version string) (string, error) {
+	if !puppetfile.ValidVersion(version) {
+		return "", fmt.Errorf("forge: module %s: invalid version %q", slug, version)
+	}
 	dst := filepath.Join(c.CacheDir, slug+"-"+version+".tar.gz")
 	if _, err := os.Stat(dst); err == nil {
 		return dst, nil
@@ -82,6 +91,8 @@ func (c *Client) download(ctx context.Context, rel release, dst string) error {
 		h, want = sha256.New(), rel.FileSHA256
 	case rel.FileMD5 != "":
 		h, want = md5.New(), rel.FileMD5 //nolint:gosec // integrity check against the Forge's own digest
+	default:
+		return errors.New("release advertises no file_sha256 or file_md5")
 	}
 	resp, err := c.get(ctx, rel.FileURI)
 	if err != nil {
@@ -96,21 +107,19 @@ func (c *Client) download(ctx context.Context, rel release, dst string) error {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	var w io.Writer = tmp
-	if h != nil {
-		w = io.MultiWriter(tmp, h)
-	}
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, MaxExtractBytes+1))
+	if err != nil {
 		_ = tmp.Close()
 		return redact(err)
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if h != nil {
-		if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, want) {
-			return fmt.Errorf("checksum mismatch: got %s, want %s", got, want)
-		}
+	if n > MaxExtractBytes {
+		return fmt.Errorf("release tarball is larger than %d bytes", MaxExtractBytes)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, want) {
+		return fmt.Errorf("checksum mismatch: got %s, want %s", got, want)
 	}
 	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
 		return err
@@ -165,6 +174,33 @@ func redact(err error) error {
 		return ue.Err
 	}
 	return err
+}
+
+var forgeAliases = map[string]string{
+	"forge.puppetlabs.com":    "forgeapi.puppet.com",
+	"forgeapi.puppetlabs.com": "forgeapi.puppet.com",
+	"forge.puppet.com":        "forgeapi.puppet.com",
+}
+
+// SameForge reports whether two Forge references, bare hosts or URLs, name
+// the same Forge. The historic Puppet Forge hostnames count as one.
+func SameForge(a, b string) bool {
+	return forgeHost(a) == forgeHost(b)
+}
+
+func forgeHost(ref string) string {
+	if !strings.Contains(ref, "://") {
+		ref = "https://" + ref
+	}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return ref
+	}
+	host := strings.ToLower(u.Hostname())
+	if canon, ok := forgeAliases[host]; ok {
+		return canon
+	}
+	return host
 }
 
 // CacheKey names a per-Forge cache directory without any credentials in

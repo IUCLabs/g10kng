@@ -138,6 +138,7 @@ func TestParseErrors(t *testing.T) {
 		{"traversing install_path", "mod 'x', :git => 'u', :install_path => '../x'\n", "must not contain a .. component"},
 		{"git dir install_path", "mod 'x', :git => 'u', :install_path => '.git'\n", "inside the environment"},
 		{"duplicate install dir", "mod 'a-x', '1.0.0'\nmod 'x', :git => 'u'\n", "line 2: module \"x\" installs to modules/x, already used by the module on line 1"},
+		{"moduledir after mod", "mod 'a-x', '1.0.0'\nmoduledir 'vendor'\n", "line 2: moduledir must come before any mod"},
 		{"moduledir twice", "moduledir 'a'\nmoduledir 'b'\n", "line 2: moduledir is declared more than once"},
 		{"empty git", "mod 'x', :git => ''\n", "must be a non-empty string"},
 		{"control branch tag", "mod 'x', :git => 'u', :tag => :control_branch\n", ":tag must be a non-empty string"},

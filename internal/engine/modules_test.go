@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -321,5 +323,27 @@ func TestRedactURL(t *testing.T) {
 		if got := redactURL(in); got != want {
 			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestPuppetfileForgeMismatchWarns(t *testing.T) {
+	for _, c := range []struct {
+		forge string
+		warn  bool
+	}{
+		{"forge.example.org", true},
+		{"FORGE_URL", false},
+	} {
+		t.Run(c.forge, func(t *testing.T) {
+			f, srv := moduleFixture(t, "")
+			pf := "forge '" + strings.ReplaceAll(c.forge, "FORGE_URL", srv.URL) + "'\nmod 'puppetlabs-stdlib', '9.7.0'\n"
+			f.remote.commit(map[string]string{"Puppetfile": pf})
+			publish(t, srv, "puppetlabs-stdlib", "9.7.0")
+			var buf bytes.Buffer
+			f.mustDeploy(f.engine(WithModules(), WithLogger(slog.New(slog.NewTextHandler(&buf, nil)))))
+			if got := strings.Contains(buf.String(), "Puppetfile forge differs"); got != c.warn {
+				t.Errorf("warned = %v, want %v; log:\n%s", got, c.warn, buf.String())
+			}
+		})
 	}
 }

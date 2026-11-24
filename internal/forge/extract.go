@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -41,9 +42,15 @@ func extract(tr *tar.Reader, dst string) error {
 	}
 	top := ""
 	budget := MaxExtractBytes
+	var links []string
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			for _, rel := range links {
+				if err := checkLink(dst, rel); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		if err != nil {
@@ -88,15 +95,17 @@ func extract(tr *tar.Reader, dst string) error {
 				return fmt.Errorf("entry %q: %w", hdr.Name, err)
 			}
 		case tar.TypeSymlink:
-			if path.IsAbs(hdr.Linkname) || escapes(path.Join(path.Dir(rel), hdr.Linkname)) {
-				return fmt.Errorf("symlink %q points outside the module: %q", hdr.Name, hdr.Linkname)
-			}
 			if err := mkParent(target); err != nil {
 				return err
 			}
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
 				return err
 			}
+			if err := checkLink(dst, rel); err != nil {
+				_ = os.Remove(target)
+				return err
+			}
+			links = append(links, rel)
 		case tar.TypeLink:
 			lfirst, lrel, err := splitEntry(hdr.Linkname)
 			if err != nil || lfirst != top || lrel == "" {
@@ -139,9 +148,60 @@ func splitEntry(name string) (string, string, error) {
 	return first, rest, nil
 }
 
-func escapes(p string) bool {
-	c := path.Clean(p)
-	return c == ".." || strings.HasPrefix(c, "../")
+const maxLinkHops = 40
+
+// checkLink resolves the symlink at rel against the extracted tree, following
+// earlier links component by component, and fails if it leaves root. It runs
+// again once extraction ends, since a later link can redirect an earlier one.
+func checkLink(root, rel string) error {
+	hops := 0
+	if _, err := resolve(root, strings.Split(path.Dir(rel), "/"), path.Base(rel), &hops); err != nil {
+		target, _ := os.Readlink(filepath.Join(root, filepath.FromSlash(rel)))
+		return fmt.Errorf("symlink %q points outside the module: %q", rel, target)
+	}
+	return nil
+}
+
+// resolve walks p from the directory dir (components below root) and returns
+// where it lands. Missing components are taken lexically.
+func resolve(root string, dir []string, p string, hops *int) ([]string, error) {
+	if path.IsAbs(p) {
+		return nil, errors.New("absolute")
+	}
+	cur := slices.Clone(dir)
+	if len(cur) == 1 && cur[0] == "." {
+		cur = nil
+	}
+	for _, part := range strings.Split(p, "/") {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if len(cur) == 0 {
+				return nil, errors.New("escapes")
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		}
+		next := append(slices.Clone(cur), part)
+		full := filepath.Join(append([]string{root}, next...)...)
+		fi, err := os.Lstat(full)
+		if err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if *hops++; *hops > maxLinkHops {
+			return nil, errors.New("too many links")
+		}
+		target, err := os.Readlink(full)
+		if err != nil {
+			return nil, err
+		}
+		if cur, err = resolve(root, cur, target, hops); err != nil {
+			return nil, err
+		}
+	}
+	return cur, nil
 }
 
 // checkParents refuses a path whose existing ancestors below root include a

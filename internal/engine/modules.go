@@ -90,6 +90,9 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 	if err != nil {
 		return err
 	}
+	if pf.Forge != "" && !forge.SameForge(pf.Forge, e.cfg.Forge.BaseURL) {
+		e.log.Warn("Puppetfile forge differs from forge.baseurl; using forge.baseurl", "env", b.Env, "puppetfile_forge", forge.CacheKey(pf.Forge), "baseurl", forge.CacheKey(e.cfg.Forge.BaseURL))
+	}
 	seed, err := e.seedModules(b)
 	if err != nil {
 		return fmt.Errorf("read seed modules: %w", err)
@@ -134,8 +137,6 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 	return nil
 }
 
-// seedModules returns the seed slot's module records by path when this slot
-// was hardlinked from it, so unchanged modules can stay shared.
 func readPuppetfile(read func() ([]byte, error)) (*puppetfile.Puppetfile, error) {
 	data, err := read()
 	if errors.Is(err, fs.ErrNotExist) {
@@ -193,6 +194,8 @@ func (e *Engine) modulesFresh(ctx context.Context, ref envRef, m *Metadata) (boo
 	return slices.Equal(recs, m.Modules), nil
 }
 
+// seedModules returns the seed slot's module records by path when this slot
+// was hardlinked from it, so unchanged modules can stay shared.
 func (e *Engine) seedModules(b *Build) (map[string]ModuleRecord, error) {
 	if b.SeedDir == "" || e.cfg.G10kng.SeedMode == config.SeedModeCheckout {
 		return nil, nil
