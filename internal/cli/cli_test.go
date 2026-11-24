@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -48,29 +50,71 @@ func TestConfigFlagDefault(t *testing.T) {
 	}
 }
 
-func TestStubsLoadConfigThenFail(t *testing.T) {
-	good := writeConfig(t, "sources:\n  p:\n    remote: https://git.example.com/p.git\n")
+func TestInvalidConfigFailsEverySubcommand(t *testing.T) {
 	bad := writeConfig(t, "cachedir: /x\n")
 	for _, sub := range []string{"deploy", "status", "gc"} {
-		t.Run(sub, func(t *testing.T) {
-			_, err := run(t, sub, "--config", good)
-			if !errors.Is(err, ErrNotImplemented) {
-				t.Errorf("valid config: err = %v, want ErrNotImplemented", err)
-			}
-			_, err = run(t, sub, "--config", bad)
-			if err == nil || errors.Is(err, ErrNotImplemented) || !strings.Contains(err.Error(), "source") {
-				t.Errorf("invalid config: err = %v, want config error", err)
-			}
-		})
+		if _, err := run(t, sub, "--config", bad); err == nil || !strings.Contains(err.Error(), "source") {
+			t.Errorf("%s: err = %v, want config error", sub, err)
+		}
 	}
 }
 
-func TestArgs(t *testing.T) {
+func TestGCNotImplemented(t *testing.T) {
 	good := writeConfig(t, "sources:\n  p:\n    remote: r\n")
-	if _, err := run(t, "deploy", "production", "benvin_x", "--config", good); !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("deploy with envs: err = %v", err)
+	if _, err := run(t, "gc", "--config", good); !errors.Is(err, ErrNotImplemented) {
+		t.Errorf("gc: err = %v", err)
 	}
-	if _, err := run(t, "status", "extra", "--config", good); err == nil || errors.Is(err, ErrNotImplemented) {
-		t.Errorf("status with args: err = %v, want arg error", err)
+	if _, err := run(t, "status", "extra", "--config", good); err == nil {
+		t.Error("status accepted positional args")
+	}
+}
+
+func git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func TestDeployAndStatus(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	root := t.TempDir()
+	repo := filepath.Join(root, "control")
+	git(t, "", "init", "--quiet", "-b", "production", repo)
+	if err := os.WriteFile(filepath.Join(repo, "environment.conf"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "--quiet", "-m", "init")
+	git(t, repo, "branch", "feature/x")
+	cfg := writeConfig(t, "sources:\n  puppet:\n    remote: "+repo+"\n    basedir: "+root+"/envs\ng10kng:\n  data_dir: "+root+"/data\n")
+
+	out, err := run(t, "deploy", "--config", cfg, "feature_x")
+	if err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	if !regexp.MustCompile(`feature_x\s+deployed\s+1\s`).MatchString(out) {
+		t.Errorf("deploy output:\n%s", out)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "envs", "production")); err == nil {
+		t.Error("deploying one env linked another")
+	}
+
+	if _, err := run(t, "deploy", "--config", cfg, "missing"); err == nil {
+		t.Error("unknown env did not fail")
+	}
+
+	out, err = run(t, "status", "--config", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`feature_x\s+1\s+[0-9a-f]{12}\s+current\s+` + regexp.QuoteMeta(root+"/data/feature_x/1")).MatchString(out) {
+		t.Errorf("status output:\n%s", out)
+	}
+	if !strings.Contains(out, "seed/puppet") {
+		t.Errorf("status missing seed:\n%s", out)
 	}
 }

@@ -32,6 +32,7 @@ func TestParseDefaults(t *testing.T) {
 			DataDir:           DefaultDataDir,
 			RetiredRetention:  time.Hour,
 			Workers:           8,
+			SeedMode:          SeedModeHardlink,
 			PuppetserverFlush: PuppetserverFlush{URL: DefaultPuppetserverURL},
 		},
 	}
@@ -147,6 +148,7 @@ func TestParseErrors(t *testing.T) {
 		{"unknown hook key", minimal + "g10kng:\n  post_hooks:\n    - name: a\n      cmd: [x]\n", []string{`unknown key "cmd"`}},
 		{"negative workers", minimal + "g10kng:\n  workers: -2\n", []string{"g10kng.workers must be positive, got -2"}},
 		{"zero workers", minimal + "g10kng:\n  workers: 0\n", []string{"g10kng.workers must be positive, got 0"}},
+		{"unknown seed mode", minimal + "g10kng:\n  seed_mode: copy\n", []string{`g10kng.seed_mode must be "hardlink" or "checkout", got "copy"`}},
 		{"sources not a mapping", "sources: [a]\n", []string{"sources: line 1: must be a mapping"}},
 		{"duplicate source after symbol strip", "sources:\n  a:\n    remote: r\n  :a:\n    remote: s\n", []string{`sources: line 4: duplicate source "a"`}},
 		{"shared basedir without prefix", "sources:\n  a:\n    remote: r\n  b:\n    remote: s\n", []string{`sources.b: shares basedir "/etc/puppetlabs/code/environments" and prefix "" with sources.a`}},
@@ -271,5 +273,15 @@ func TestLoad(t *testing.T) {
 	}
 	if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), bad) {
 		t.Errorf("invalid file error should name the path, got %v", err)
+	}
+}
+
+func TestParseSeedMode(t *testing.T) {
+	cfg, err := Parse([]byte(minimal + "g10kng:\n  seed_mode: checkout\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.G10kng.SeedMode != SeedModeCheckout {
+		t.Errorf("seed_mode = %q, want checkout", cfg.G10kng.SeedMode)
 	}
 }

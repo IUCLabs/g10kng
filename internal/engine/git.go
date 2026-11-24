@@ -1,0 +1,232 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/IUCLabs/g10kng/internal/config"
+)
+
+// Repository-location variables would redirect every git call away from the
+// cache or slot it targets.
+var scrubbedGitEnv = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_NAMESPACE":                    true,
+	"GIT_PREFIX":                       true,
+}
+
+// gitEnv passes config through GIT_CONFIG_* so values such as the remote URL
+// stay off argv and off disk; any inherited GIT_CONFIG_* list is replaced.
+func gitEnv(config [][2]string) []string {
+	env := []string{"GIT_TERMINAL_PROMPT=0"}
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if scrubbedGitEnv[k] {
+			continue
+		}
+		if len(config) > 0 && (k == "GIT_CONFIG_COUNT" || strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_")) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if len(config) > 0 {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(config)))
+		for i, kv := range config {
+			env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
+		}
+	}
+	return env
+}
+
+// gitWaitDelay bounds how long a cancelled git gets to remove its lockfiles
+// after SIGTERM before it is killed.
+var gitWaitDelay = 10 * time.Second
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return execGit(ctx, dir, "", nil, args...)
+}
+
+// execGit replaces secret in git's stderr so a remote URL carrying
+// credentials never reaches an error message.
+func execGit(ctx context.Context, dir, secret string, config [][2]string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = gitEnv(config)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = gitWaitDelay
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := stderr.String()
+		if secret != "" {
+			msg = strings.ReplaceAll(msg, secret, "<remote>")
+		}
+		return "", fmt.Errorf("git %s: %w: %s", gitSubcommand(args), err, strings.TrimSpace(msg))
+	}
+	return stdout.String(), nil
+}
+
+// gitSubcommand names the command for errors without echoing arguments, which
+// can carry credentials embedded in remote URLs.
+func gitSubcommand(args []string) string {
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			return a
+		}
+	}
+	return ""
+}
+
+// cache is the bare repository for one remote. Its mutex serialises fetches
+// and worktree creation, which both rewrite shared repository metadata.
+type cache struct {
+	dir    string
+	remote string
+	mu     sync.Mutex
+}
+
+// Worktrees share this config. trustctime=false lets a slot reuse the seed's
+// index: hardlinking bumps ctime on the shared inode, everything else matches.
+// No remote is configured on disk: origin is defined per command through the
+// environment.
+var cacheSettings = [][2]string{
+	{"core.trustctime", "false"},
+	{"core.untrackedCache", "false"},
+	{"core.splitIndex", "false"},
+	{"gc.autoDetach", "false"},
+}
+
+func cacheDir(cachedir, remote string) string {
+	if u, err := url.Parse(remote); err == nil && u.User != nil {
+		u.User = nil
+		remote = u.String()
+	}
+	return filepath.Join(cachedir, config.SanitizeEnvName(remote)+".git")
+}
+
+func (c *cache) git(ctx context.Context, args ...string) (string, error) {
+	return execGit(ctx, "", c.remote, nil, append([]string{"--git-dir=" + c.dir}, args...)...)
+}
+
+// gitRemote runs a command that talks to origin. HTTP credentials move from
+// the URL into a header because git hands the URL to its remote helper on argv.
+func (c *cache) gitRemote(ctx context.Context, args ...string) (string, error) {
+	return execGit(ctx, "", c.remote, remoteConfig(c.remote), append([]string{"--git-dir=" + c.dir}, args...)...)
+}
+
+func remoteConfig(remote string) [][2]string {
+	u, err := url.Parse(remote)
+	if err != nil || u.User == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return [][2]string{{"remote.origin.url", remote}}
+	}
+	pass, _ := u.User.Password()
+	auth := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pass))
+	u.User = nil
+	return [][2]string{
+		{"remote.origin.url", u.String()},
+		{"http.extraHeader", "Authorization: Basic " + auth},
+	}
+}
+
+type remoteState struct {
+	branches      map[string]string
+	defaultBranch string
+}
+
+func (c *cache) sync(ctx context.Context) (remoteState, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var st remoteState
+	if _, err := os.Stat(filepath.Join(c.dir, "HEAD")); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(c.dir, 0o755); err != nil {
+			return st, err
+		}
+		if _, err := runGit(ctx, "", "init", "--bare", "--quiet", c.dir); err != nil {
+			return st, err
+		}
+	}
+	for _, kv := range cacheSettings {
+		if _, err := c.git(ctx, "config", kv[0], kv[1]); err != nil {
+			return st, err
+		}
+	}
+	if _, err := c.git(ctx, "config", "--get-regexp", `^remote\.origin\.`); err == nil {
+		if _, err := c.git(ctx, "config", "--remove-section", "remote.origin"); err != nil {
+			return st, err
+		}
+	}
+	if _, err := c.gitRemote(ctx, "fetch", "--prune", "--no-tags", "--quiet", "origin", "+refs/heads/*:refs/heads/*"); err != nil {
+		return st, err
+	}
+	out, err := c.gitRemote(ctx, "ls-remote", "--symref", "origin", "HEAD")
+	if err != nil {
+		return st, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if ref, ok := strings.CutPrefix(line, "ref: refs/heads/"); ok {
+			st.defaultBranch, _, _ = strings.Cut(ref, "\t")
+		}
+	}
+	out, err = c.git(ctx, "for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads/")
+	if err != nil {
+		return st, err
+	}
+	st.branches = map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if name, sha, ok := strings.Cut(line, " "); ok {
+			st.branches[name] = sha
+		}
+	}
+	return st, nil
+}
+
+func (c *cache) addWorktree(ctx context.Context, dir, sha string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.git(ctx, "worktree", "add", "--no-checkout", "--detach", "--quiet", dir, sha)
+	return err
+}
+
+func (c *cache) pruneWorktrees(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(c.dir, "HEAD")); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	_, err := c.git(ctx, "worktree", "prune")
+	return err
+}
+
+// worktreeGitDir resolves the per-worktree admin dir from the slot's .git file.
+func worktreeGitDir(slotDir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(slotDir, ".git"))
+	if err != nil {
+		return "", err
+	}
+	dir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: ")
+	if !ok {
+		return "", fmt.Errorf("%s/.git is not a worktree link", slotDir)
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(slotDir, dir)
+	}
+	return dir, nil
+}

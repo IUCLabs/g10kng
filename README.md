@@ -34,6 +34,7 @@ g10kng:
   data_dir: /data/g10kng       # default
   retired_retention: 1h        # default; 0 also means default
   workers: 8                   # default; must be >= 1
+  seed_mode: hardlink          # default; or checkout
   pre_hooks: []                # run before Puppetfile modules deploy
   post_hooks:                  # run after modules, before the swap
     - name: generate-types
@@ -50,6 +51,16 @@ g10kng:
 Hooks must only create new files: slots share inodes with the seed slot, so an
 in-place edit would corrupt the seed and sibling slots.
 
+`seed_mode: hardlink` populates each slot by hardlinking the seed slot and
+rewriting only differing files; `checkout` does a full checkout of the target
+sha from the cache instead (the seed is still built and kept).
+
+`cachedir` must be on the same volume as `data_dir` when `data_dir` is
+shared: each slot's `.git` file holds the absolute path of its cache.
+
+Remote URLs are passed to git per fetch and never written to the cache's
+config.
+
 Sources are processed in the order they are declared. Sources may share a
 `basedir` only with distinct prefixes, otherwise their environment names would
 collide.
@@ -65,10 +76,24 @@ source sets `prefix` (`true` uses the source name).
 <data_dir>/
   .lock                                     flock, one run per data_dir
   .cache/                                   bare git repos per source/module
-  seed/<N>/                                 pristine default branch, no hooks
+  seed/<source>/<N>/                        pristine default branch, no hooks
+  seed/<source>/current -> <N>              seed's current slot, never in basedir
   <env>/<N>/                                slot (worktree + modules)
   <env>/<N>.yaml                            slot metadata, written on success
+  <env>/.last-slot                          highest slot number ever allocated
 ```
+
+A slot is `git worktree add --no-checkout` from the bare cache, hardlinked
+from the current seed slot, then `git read-tree --reset -u` against the seed's
+index so only differing paths are unlinked and recreated. Metadata is written
+only for a fully built slot; the basedir symlink is the source of truth and
+metadata is reconciled to it at the start of every run and around every swap.
+A branch deleted on the remote has its symlink removed and its slots retired;
+a source that fails to fetch, has no branches or no default branch removes
+nothing. At the end of every deploy, slot dirs without metadata that no link
+targets (failed builds) are deleted and the caches' worktrees pruned; their
+numbers are never reused.
+The env name `seed` is reserved.
 
 ## Development
 
