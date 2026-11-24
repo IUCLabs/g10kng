@@ -1,0 +1,307 @@
+// Package config loads r10k.yaml plus the g10kng extension block.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	DefaultPath              = "/etc/puppetlabs/r10k/r10k.yaml"
+	DefaultBasedir           = "/etc/puppetlabs/code/environments"
+	DefaultDataDir           = "/data/g10kng"
+	DefaultRetiredRetention  = time.Hour
+	DefaultWorkers           = 8
+	DefaultHookTimeout       = 5 * time.Minute
+	DefaultPuppetserverURL   = "https://localhost:8140"
+	DefaultForgeBaseURL      = "https://forgeapi.puppet.com"
+	defaultCacheDirComponent = ".cache"
+)
+
+type Config struct {
+	CacheDir string
+	Sources  []Source
+	Forge    Forge
+	G10kng   G10kng
+}
+
+type Source struct {
+	Name    string
+	Remote  string
+	Basedir string
+	// Prefix is prepended to environment names as "<prefix>_"; empty disables it.
+	Prefix string
+}
+
+type Forge struct {
+	BaseURL string `yaml:"baseurl"`
+}
+
+type G10kng struct {
+	DataDir           string            `yaml:"data_dir"`
+	RetiredRetention  time.Duration     `yaml:"retired_retention"`
+	Workers           int               `yaml:"workers"`
+	PreHooks          []Hook            `yaml:"pre_hooks"`
+	PostHooks         []Hook            `yaml:"post_hooks"`
+	PuppetserverFlush PuppetserverFlush `yaml:"puppetserver_flush"`
+}
+
+type Hook struct {
+	Name    string        `yaml:"name"`
+	Command []string      `yaml:"command"`
+	Timeout time.Duration `yaml:"timeout"`
+}
+
+type PuppetserverFlush struct {
+	Enabled bool   `yaml:"enabled"`
+	URL     string `yaml:"url"`
+	Cert    string `yaml:"cert"`
+	Key     string `yaml:"key"`
+	CA      string `yaml:"ca"`
+}
+
+type rawConfig struct {
+	CacheDir string               `yaml:"cachedir"`
+	Sources  map[string]rawSource `yaml:"sources"`
+	Forge    Forge                `yaml:"forge"`
+	G10kng   yaml.Node            `yaml:"g10kng"`
+}
+
+type rawSource struct {
+	Remote  string    `yaml:"remote"`
+	Basedir string    `yaml:"basedir"`
+	Prefix  yaml.Node `yaml:"prefix"`
+}
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse decodes r10k.yaml. Unknown r10k keys are ignored (r10k has many this
+// tool does not use); unknown keys inside the g10kng block are rejected.
+func Parse(data []byte) (*Config, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse yaml: %w", err)
+	}
+	if len(doc.Content) == 0 {
+		return nil, errors.New("config is empty")
+	}
+	stripSymbolKeys(&doc)
+
+	var raw rawConfig
+	if err := doc.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+
+	cfg := &Config{CacheDir: raw.CacheDir, Forge: raw.Forge}
+	if err := decodeStrict(&raw.G10kng, &cfg.G10kng); err != nil {
+		return nil, fmt.Errorf("g10kng: %w", err)
+	}
+
+	names := make([]string, 0, len(raw.Sources))
+	for name := range raw.Sources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rs := raw.Sources[name]
+		prefix, err := resolvePrefix(name, &rs.Prefix)
+		if err != nil {
+			return nil, fmt.Errorf("sources.%s.prefix: %w", name, err)
+		}
+		cfg.Sources = append(cfg.Sources, Source{Name: name, Remote: rs.Remote, Basedir: rs.Basedir, Prefix: prefix})
+	}
+
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// stripSymbolKeys turns Ruby-symbol mapping keys (":cachedir") into plain ones,
+// since r10k accepts both spellings.
+func stripSymbolKeys(n *yaml.Node) {
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i < len(n.Content); i += 2 {
+			k := n.Content[i]
+			if k.Kind == yaml.ScalarNode {
+				k.Value = strings.TrimPrefix(k.Value, ":")
+			}
+		}
+	}
+	for _, c := range n.Content {
+		stripSymbolKeys(c)
+	}
+}
+
+func decodeStrict(n *yaml.Node, out *G10kng) error {
+	if n.Kind == 0 {
+		return nil
+	}
+	if err := checkKnownKeys(n, reflect.TypeOf(*out)); err != nil {
+		return err
+	}
+	return n.Decode(out)
+}
+
+// checkKnownKeys rejects mapping keys with no matching yaml tag in t, so typos
+// in the g10kng block fail loudly instead of silently using defaults.
+func checkKnownKeys(n *yaml.Node, t reflect.Type) error {
+	switch {
+	case t.Kind() == reflect.Slice && n.Kind == yaml.SequenceNode:
+		for _, c := range n.Content {
+			if err := checkKnownKeys(c, t.Elem()); err != nil {
+				return err
+			}
+		}
+	case t.Kind() == reflect.Struct && n.Kind == yaml.MappingNode:
+		fields := map[string]reflect.Type{}
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			fields[strings.Split(f.Tag.Get("yaml"), ",")[0]] = f.Type
+		}
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			ft, ok := fields[k.Value]
+			if !ok {
+				return fmt.Errorf("line %d: unknown key %q", k.Line, k.Value)
+			}
+			if err := checkKnownKeys(n.Content[i+1], ft); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// resolvePrefix follows r10k: true uses the source name, false/absent disables
+// it, any other string is used verbatim.
+func resolvePrefix(source string, n *yaml.Node) (string, error) {
+	if n.Kind == 0 || n.Tag == "!!null" {
+		return "", nil
+	}
+	if n.Kind != yaml.ScalarNode {
+		return "", errors.New("must be a boolean or string")
+	}
+	if n.Tag == "!!bool" {
+		var b bool
+		if err := n.Decode(&b); err != nil {
+			return "", err
+		}
+		if b {
+			return source, nil
+		}
+		return "", nil
+	}
+	return n.Value, nil
+}
+
+func (c *Config) applyDefaults() {
+	g := &c.G10kng
+	if g.DataDir == "" {
+		g.DataDir = DefaultDataDir
+	}
+	if g.RetiredRetention == 0 {
+		g.RetiredRetention = DefaultRetiredRetention
+	}
+	if g.Workers == 0 {
+		g.Workers = DefaultWorkers
+	}
+	for _, hooks := range [][]Hook{g.PreHooks, g.PostHooks} {
+		for i := range hooks {
+			if hooks[i].Timeout == 0 {
+				hooks[i].Timeout = DefaultHookTimeout
+			}
+		}
+	}
+	if g.PuppetserverFlush.URL == "" {
+		g.PuppetserverFlush.URL = DefaultPuppetserverURL
+	}
+	if c.CacheDir == "" {
+		c.CacheDir = filepath.Join(g.DataDir, defaultCacheDirComponent)
+	}
+	if c.Forge.BaseURL == "" {
+		c.Forge.BaseURL = DefaultForgeBaseURL
+	}
+	for i := range c.Sources {
+		if c.Sources[i].Basedir == "" {
+			c.Sources[i].Basedir = DefaultBasedir
+		}
+	}
+}
+
+func (c *Config) Validate() error {
+	var errs []error
+	g := c.G10kng
+	if len(c.Sources) == 0 {
+		errs = append(errs, errors.New("sources: at least one source is required"))
+	}
+	for _, s := range c.Sources {
+		if s.Remote == "" {
+			errs = append(errs, fmt.Errorf("sources.%s.remote is required", s.Name))
+		}
+		if !filepath.IsAbs(s.Basedir) {
+			errs = append(errs, fmt.Errorf("sources.%s.basedir must be absolute, got %q", s.Name, s.Basedir))
+		}
+	}
+	if !filepath.IsAbs(g.DataDir) {
+		errs = append(errs, fmt.Errorf("g10kng.data_dir must be absolute, got %q", g.DataDir))
+	}
+	if g.RetiredRetention < 0 {
+		errs = append(errs, fmt.Errorf("g10kng.retired_retention must not be negative, got %s", g.RetiredRetention))
+	}
+	if g.Workers < 0 {
+		errs = append(errs, fmt.Errorf("g10kng.workers must be positive, got %d", g.Workers))
+	}
+	seen := map[string]bool{}
+	for _, set := range []struct {
+		kind  string
+		hooks []Hook
+	}{{"pre_hooks", g.PreHooks}, {"post_hooks", g.PostHooks}} {
+		for i, h := range set.hooks {
+			where := fmt.Sprintf("g10kng.%s[%d]", set.kind, i)
+			if h.Name == "" {
+				errs = append(errs, fmt.Errorf("%s.name is required", where))
+			} else if seen[h.Name] {
+				errs = append(errs, fmt.Errorf("%s: duplicate hook name %q", where, h.Name))
+			}
+			seen[h.Name] = true
+			if len(h.Command) == 0 || h.Command[0] == "" {
+				errs = append(errs, fmt.Errorf("%s.command is required", where))
+			}
+			if h.Timeout < 0 {
+				errs = append(errs, fmt.Errorf("%s.timeout must not be negative, got %s", where, h.Timeout))
+			}
+		}
+	}
+	if f := g.PuppetserverFlush; f.Enabled {
+		for k, v := range map[string]string{"cert": f.Cert, "key": f.Key, "ca": f.CA} {
+			if v == "" {
+				errs = append(errs, fmt.Errorf("g10kng.puppetserver_flush.%s is required when enabled", k))
+			}
+		}
+		if !strings.HasPrefix(f.URL, "https://") {
+			errs = append(errs, fmt.Errorf("g10kng.puppetserver_flush.url must be https, got %q", f.URL))
+		}
+	}
+	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
+	return errors.Join(errs...)
+}

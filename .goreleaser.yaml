@@ -1,0 +1,56 @@
+version: 2
+
+project_name: g10kng
+
+builds:
+  - id: g10kng
+    main: .
+    binary: g10kng
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - id: binaries
+    ids: [g10kng]
+    formats: [binary]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+
+nfpms:
+  - id: g10kng
+    ids: [g10kng]
+    package_name: g10kng
+    # g10kng-<version>-1.x86_64.rpm
+    file_name_template: "{{ .ConventionalFileName }}"
+    vendor: myorg
+    homepage: https://github.com/IUCLabs/g10kng
+    maintainer: Ben Vincent <12552114+neoloc@users.noreply.github.com>
+    description: Atomic slot-based r10k replacement for Puppet environments
+    license: MIT
+    formats:
+      - rpm
+    release: "1"
+    bindir: /usr/bin
+
+checksum:
+  split: true
+  name_template: "{{ .ArtifactName }}.sha256"
+
+signs:
+  - artifacts: checksum
+    cmd: scripts/sign.sh
+    args: ["${artifact}", "${signature}"]
+
+release:
+  use_existing_draft: true
+  mode: keep-existing
+
+changelog:
+  disable: true

@@ -1,0 +1,202 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+const minimal = `
+sources:
+  puppet:
+    remote: https://git.example.com/puppet.git
+`
+
+func TestParseDefaults(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &Config{
+		CacheDir: "/data/g10kng/.cache",
+		Sources: []Source{{
+			Name:    "puppet",
+			Remote:  "https://git.example.com/puppet.git",
+			Basedir: DefaultBasedir,
+		}},
+		Forge: Forge{BaseURL: DefaultForgeBaseURL},
+		G10kng: G10kng{
+			DataDir:           DefaultDataDir,
+			RetiredRetention:  time.Hour,
+			Workers:           8,
+			PuppetserverFlush: PuppetserverFlush{URL: DefaultPuppetserverURL},
+		},
+	}
+	if !reflect.DeepEqual(cfg, want) {
+		t.Errorf("got  %+v\nwant %+v", cfg, want)
+	}
+}
+
+func TestParseFull(t *testing.T) {
+	cfg, err := Parse([]byte(`
+cachedir: /var/cache/r10k
+forge:
+  baseurl: https://forge.example.com
+deploy:
+  purge_levels: [deployment]
+sources:
+  puppet:
+    remote: https://git.example.com/puppet.git
+    basedir: /etc/puppetlabs/code/environments
+    prefix: true
+    invalid_branches: correct_and_warn
+  hiera:
+    remote: https://git.example.com/hiera.git
+    basedir: /etc/puppetlabs/code/hiera
+    prefix: data
+  plain:
+    remote: https://git.example.com/plain.git
+    prefix: false
+g10kng:
+  data_dir: /srv/g10kng
+  retired_retention: 30m
+  workers: 4
+  pre_hooks:
+    - name: lint
+      command: ["/bin/true"]
+  post_hooks:
+    - name: generate-types
+      command: ["/opt/puppetlabs/bin/puppet", "generate", "types", "--environment", "{{env}}"]
+      timeout: 2m
+  puppetserver_flush:
+    enabled: true
+    url: https://puppet:8140
+    cert: /etc/c.pem
+    key: /etc/k.pem
+    ca: /etc/ca.pem
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSources := []Source{
+		{Name: "hiera", Remote: "https://git.example.com/hiera.git", Basedir: "/etc/puppetlabs/code/hiera", Prefix: "data"},
+		{Name: "plain", Remote: "https://git.example.com/plain.git", Basedir: DefaultBasedir},
+		{Name: "puppet", Remote: "https://git.example.com/puppet.git", Basedir: DefaultBasedir, Prefix: "puppet"},
+	}
+	if !reflect.DeepEqual(cfg.Sources, wantSources) {
+		t.Errorf("sources = %+v, want %+v", cfg.Sources, wantSources)
+	}
+	if cfg.CacheDir != "/var/cache/r10k" || cfg.Forge.BaseURL != "https://forge.example.com" {
+		t.Errorf("cachedir/forge = %q/%q", cfg.CacheDir, cfg.Forge.BaseURL)
+	}
+	g := cfg.G10kng
+	if g.DataDir != "/srv/g10kng" || g.RetiredRetention != 30*time.Minute || g.Workers != 4 {
+		t.Errorf("g10kng = %+v", g)
+	}
+	if g.PreHooks[0].Timeout != DefaultHookTimeout {
+		t.Errorf("pre hook timeout = %s, want default", g.PreHooks[0].Timeout)
+	}
+	if h := g.PostHooks[0]; h.Name != "generate-types" || h.Timeout != 2*time.Minute || len(h.Command) != 5 {
+		t.Errorf("post hook = %+v", h)
+	}
+	want := PuppetserverFlush{Enabled: true, URL: "https://puppet:8140", Cert: "/etc/c.pem", Key: "/etc/k.pem", CA: "/etc/ca.pem"}
+	if g.PuppetserverFlush != want {
+		t.Errorf("flush = %+v", g.PuppetserverFlush)
+	}
+}
+
+func TestParseRubySymbolKeys(t *testing.T) {
+	cfg, err := Parse([]byte(`
+:cachedir: '/etc/puppetlabs/code/.g10k/cachedir'
+:sources:
+  :unkin:
+    remote: 'https://git.example.com/puppet-prod.git'
+    basedir: '/etc/puppetlabs/code/environments'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CacheDir != "/etc/puppetlabs/code/.g10k/cachedir" {
+		t.Errorf("cachedir = %q", cfg.CacheDir)
+	}
+	if len(cfg.Sources) != 1 || cfg.Sources[0].Name != "unkin" || cfg.Sources[0].Remote == "" {
+		t.Errorf("sources = %+v", cfg.Sources)
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want []string
+	}{
+		{"empty", ``, []string{"config is empty"}},
+		{"not yaml", "sources: [", []string{"parse yaml"}},
+		{"no sources", "cachedir: /x\n", []string{"at least one source"}},
+		{"source without remote", "sources:\n  a:\n    basedir: /e\n", []string{"sources.a.remote is required"}},
+		{"relative basedir", "sources:\n  a:\n    remote: r\n    basedir: envs\n", []string{"basedir must be absolute"}},
+		{"prefix list", "sources:\n  a:\n    remote: r\n    prefix: [x]\n", []string{"sources.a.prefix"}},
+		{"invalid duration", minimal + "g10kng:\n  retired_retention: soon\n", []string{"g10kng:", "line 6", "time.Duration"}},
+		{"integer duration", minimal + "g10kng:\n  retired_retention: 3600\n", []string{"g10kng:"}},
+		{"negative duration", minimal + "g10kng:\n  retired_retention: -1h\n", []string{"retired_retention must not be negative"}},
+		{"invalid hook timeout", minimal + "g10kng:\n  post_hooks:\n    - name: a\n      command: [x]\n      timeout: 5 minutes\n", []string{"g10kng:"}},
+		{"unknown g10kng key", minimal + "g10kng:\n  data_dri: /x\n", []string{`line 6: unknown key "data_dri"`}},
+		{"unknown hook key", minimal + "g10kng:\n  post_hooks:\n    - name: a\n      cmd: [x]\n", []string{`unknown key "cmd"`}},
+		{"negative workers", minimal + "g10kng:\n  workers: -2\n", []string{"workers must be positive"}},
+		{"relative data_dir", minimal + "g10kng:\n  data_dir: data\n", []string{"data_dir must be absolute"}},
+		{"hook without name or command", minimal + "g10kng:\n  pre_hooks:\n    - timeout: 1m\n", []string{"pre_hooks[0].name is required", "pre_hooks[0].command is required"}},
+		{"duplicate hook names", minimal + "g10kng:\n  pre_hooks:\n    - {name: a, command: [x]}\n  post_hooks:\n    - {name: a, command: [y]}\n", []string{`post_hooks[0]: duplicate hook name "a"`}},
+		{"flush missing tls", minimal + "g10kng:\n  puppetserver_flush:\n    enabled: true\n", []string{"flush.cert is required", "flush.key is required", "flush.ca is required"}},
+		{"flush plain http", minimal + "g10kng:\n  puppetserver_flush:\n    enabled: true\n    url: http://p:8140\n    cert: c\n    key: k\n    ca: a\n", []string{"url must be https"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.yaml))
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+		})
+	}
+}
+
+func TestParseIgnoresUnknownR10kKeys(t *testing.T) {
+	_, err := Parse([]byte(minimal + "postrun: [/bin/true]\ngit:\n  provider: shellgit\n"))
+	if err != nil {
+		t.Fatalf("unknown r10k keys should be ignored: %v", err)
+	}
+}
+
+func TestParseFlushDisabledNeedsNoTLS(t *testing.T) {
+	if _, err := Parse([]byte(minimal + "g10kng:\n  puppetserver_flush:\n    enabled: false\n")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoad(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "r10k.yaml")
+	if err := os.WriteFile(path, []byte(minimal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(filepath.Join(dir, "missing.yaml")); err == nil || !strings.Contains(err.Error(), "read config") {
+		t.Errorf("missing file error = %v", err)
+	}
+	bad := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(bad, []byte("cachedir: /x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), bad) {
+		t.Errorf("invalid file error should name the path, got %v", err)
+	}
+}

@@ -1,2 +1,75 @@
 # g10kng
-Fast, atomic, worktree/slot-based r10k implementation for Puppet environments.
+
+Fast, atomic, worktree/slot-based r10k replacement for Puppet environments.
+
+Each environment is built into a fresh slot (a git worktree hardlinked from a
+pristine `seed` slot, with only changed files replaced) and swapped in with an
+atomic symlink rename, so puppetserver never reads a half-deployed environment.
+The same binary runs per-host on puppet VMs and as a single run against a
+shared RWX volume in Kubernetes.
+
+## Usage
+
+```
+g10kng deploy [env...]   build and swap in changed environments
+g10kng status            show current and retired slots
+g10kng gc                remove expired retired slots and failed builds
+```
+
+`--config` defaults to `/etc/puppetlabs/r10k/r10k.yaml`.
+
+## Configuration
+
+Standard r10k keys (`cachedir`, `sources.<name>.remote|basedir|prefix`,
+`forge.baseurl`) are honoured, with or without Ruby-symbol (`:key:`) spelling;
+other r10k keys are ignored. g10kng settings live in their own block, where
+unknown keys are rejected:
+
+```yaml
+sources:
+  puppet:
+    remote: https://git.example.com/puppet.git
+    basedir: /etc/puppetlabs/code/environments
+g10kng:
+  data_dir: /data/g10kng       # default
+  retired_retention: 1h        # default
+  workers: 8                   # default
+  pre_hooks: []                # run before Puppetfile modules deploy
+  post_hooks:                  # run after modules, before the swap
+    - name: generate-types
+      command: ["/opt/puppetlabs/bin/puppet", "generate", "types", "--environment", "{{env}}"]
+      timeout: 5m              # default
+  puppetserver_flush:
+    enabled: false             # default
+    url: https://localhost:8140
+    cert: /etc/puppetlabs/puppet/ssl/certs/host.pem
+    key: /etc/puppetlabs/puppet/ssl/private_keys/host.pem
+    ca: /etc/puppetlabs/puppet/ssl/certs/ca.pem
+```
+
+Hooks must only create new files: slots share inodes with the seed slot, so an
+in-place edit would corrupt the seed and sibling slots.
+
+Environment names are the branch with every non-word character replaced by `_`
+(`benvin/foo-bar` -> `benvin_foo_bar`), prefixed with `<prefix>_` when the
+source sets `prefix` (`true` uses the source name).
+
+## Layout
+
+```
+<basedir>/<env> -> <data_dir>/<env>/<N>     symlink, swapped atomically
+<data_dir>/
+  .lock                                     flock, one run per data_dir
+  .cache/                                   bare git repos per source/module
+  seed/<N>/                                 pristine default branch, no hooks
+  <env>/<N>/                                slot (worktree + modules)
+  <env>/<N>.yaml                            slot metadata, written on success
+```
+
+## Development
+
+```
+make pre-commit test lint build
+make rpm                 # local snapshot of the release artifacts
+make patch|minor|major   # draft a release and push the tag
+```
