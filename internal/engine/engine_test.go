@@ -802,3 +802,29 @@ func TestStatusReportsInvalidEnvAndContinues(t *testing.T) {
 		t.Errorf("rows = %+v", rows)
 	}
 }
+
+func TestStaleExportDirRemoved(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+
+	stale := filepath.Join(f.cfg.CacheDir, ".export-123")
+	if err := os.MkdirAll(filepath.Join(stale, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "sub", "index"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(f.cfg.CacheDir, ".export-file")
+	if err := os.WriteFile(keep, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.mustDeploy(e)
+	if exists(stale) {
+		t.Error("stale export dir left behind")
+	}
+	if !exists(keep) || !exists(f.cacheDir()) {
+		t.Error("removed cache content that is not an export dir")
+	}
+}

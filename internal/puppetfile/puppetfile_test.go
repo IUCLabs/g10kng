@@ -138,6 +138,8 @@ func TestParseErrors(t *testing.T) {
 		{"traversing install_path", "mod 'x', :git => 'u', :install_path => '../x'\n", "must not contain a .. component"},
 		{"git dir install_path", "mod 'x', :git => 'u', :install_path => '.git'\n", "inside the environment"},
 		{"duplicate install dir", "mod 'a-x', '1.0.0'\nmod 'x', :git => 'u'\n", "line 2: module \"x\" installs to modules/x, already used by the module on line 1"},
+		{"nested install dir", "mod 'a', :git => 'u'\nmod 'b', :git => 'v', :install_path => 'modules/a'\n", "line 2: module \"b\" installs to modules/a/b, which nests with modules/a of the module on line 1"},
+		{"enclosing install dir", "mod 'acme-b', '1.0.0', :install_path => 'site/a'\nmod 'a', :git => 'u', :install_path => 'site'\n", "line 2: module \"a\" installs to site/a, which nests with site/a/b of the module on line 1"},
 		{"moduledir after mod", "mod 'a-x', '1.0.0'\nmoduledir 'vendor'\n", "line 2: moduledir must come before any mod"},
 		{"moduledir twice", "moduledir 'a'\nmoduledir 'b'\n", "line 2: moduledir is declared more than once"},
 		{"empty git", "mod 'x', :git => ''\n", "must be a non-empty string"},
@@ -166,5 +168,12 @@ func TestModuleDir(t *testing.T) {
 	m.InstallPath = "site"
 	if got := m.Dir("external_modules"); got != "site/bind" {
 		t.Errorf("Dir with install_path = %s", got)
+	}
+}
+
+func TestSiblingPrefixDirsAreNotNested(t *testing.T) {
+	src := "mod 'a', :git => 'u'\nmod 'ab', :git => 'v'\nmod 'acme-c', '1.0.0', :install_path => 'modules/ab_c'\n"
+	if _, err := Parse(src); err != nil {
+		t.Fatalf("Parse: %v", err)
 	}
 }

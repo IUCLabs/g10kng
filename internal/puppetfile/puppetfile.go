@@ -151,16 +151,23 @@ func Parse(src string) (*Puppetfile, error) {
 			return nil, &Error{Line: t.line, Msg: fmt.Sprintf("unsupported statement %q", t.text)}
 		}
 	}
-	seen := map[string]int{}
-	for _, m := range pf.Modules {
+	for i, m := range pf.Modules {
 		dir := m.Dir(pf.ModuleDir)
-		if first, ok := seen[dir]; ok {
-			return nil, &Error{Line: m.Line, Msg: fmt.Sprintf("module %q installs to %s, already used by the module on line %d", m.Name, dir, first)}
+		for _, prev := range pf.Modules[:i] {
+			pdir := prev.Dir(pf.ModuleDir)
+			switch {
+			case dir == pdir:
+				return nil, &Error{Line: m.Line, Msg: fmt.Sprintf("module %q installs to %s, already used by the module on line %d", m.Name, dir, prev.Line)}
+			case within(dir, pdir), within(pdir, dir):
+				return nil, &Error{Line: m.Line, Msg: fmt.Sprintf("module %q installs to %s, which nests with %s of the module on line %d", m.Name, dir, pdir, prev.Line)}
+			}
 		}
-		seen[dir] = m.Line
 	}
 	return pf, nil
 }
+
+// within reports whether p lies strictly below dir.
+func within(p, dir string) bool { return strings.HasPrefix(p, dir+"/") }
 
 func singleString(t token, args []arg, seen bool) (string, error) {
 	if seen {
