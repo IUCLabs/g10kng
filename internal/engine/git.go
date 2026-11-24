@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
 )
@@ -29,31 +32,49 @@ var scrubbedGitEnv = map[string]bool{
 	"GIT_PREFIX":                       true,
 }
 
-func gitEnv() []string {
+// gitEnv passes config through GIT_CONFIG_* so values such as the remote URL
+// stay off argv and off disk; any inherited GIT_CONFIG_* list is replaced.
+func gitEnv(config [][2]string) []string {
 	env := []string{"GIT_TERMINAL_PROMPT=0"}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if !scrubbedGitEnv[k] {
-			env = append(env, kv)
+		if scrubbedGitEnv[k] {
+			continue
+		}
+		if len(config) > 0 && (k == "GIT_CONFIG_COUNT" || strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_")) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if len(config) > 0 {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(config)))
+		for i, kv := range config {
+			env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
 		}
 	}
 	return env
 }
 
+// gitWaitDelay bounds how long a cancelled git gets to remove its lockfiles
+// after SIGTERM before it is killed.
+var gitWaitDelay = 10 * time.Second
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	return runGitRedacted(ctx, dir, "", args...)
+	return execGit(ctx, dir, "", nil, args...)
 }
 
-// runGitRedacted replaces secret in git's stderr so a remote URL carrying
+// execGit replaces secret in git's stderr so a remote URL carrying
 // credentials never reaches an error message.
-func runGitRedacted(ctx context.Context, dir, secret string, args ...string) (string, error) {
-	return runGitEnv(ctx, dir, secret, nil, args...)
+func execGit(ctx context.Context, dir, secret string, config [][2]string, args ...string) (string, error) {
+	return execGitEnv(ctx, dir, secret, config, nil, args...)
 }
 
-func runGitEnv(ctx context.Context, dir, secret string, env []string, args ...string) (string, error) {
+func execGitEnv(ctx context.Context, dir, secret string, config [][2]string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(gitEnv(), env...)
+	cmd.Env = append(gitEnv(config), env...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = gitWaitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -88,8 +109,8 @@ type cache struct {
 
 // Worktrees share this config. trustctime=false lets a slot reuse the seed's
 // index: hardlinking bumps ctime on the shared inode, everything else matches.
-// No remote is configured: the URL is passed per fetch so it never lands on
-// disk.
+// No remote is configured on disk: origin is defined per command through the
+// environment.
 var cacheSettings = [][2]string{
 	{"core.trustctime", "false"},
 	{"core.untrackedCache", "false"},
@@ -106,7 +127,27 @@ func cacheDir(cachedir, remote string) string {
 }
 
 func (c *cache) git(ctx context.Context, args ...string) (string, error) {
-	return runGitRedacted(ctx, "", c.remote, append([]string{"--git-dir=" + c.dir}, args...)...)
+	return execGit(ctx, "", c.remote, nil, append([]string{"--git-dir=" + c.dir}, args...)...)
+}
+
+// gitRemote runs a command that talks to origin. HTTP credentials move from
+// the URL into a header because git hands the URL to its remote helper on argv.
+func (c *cache) gitRemote(ctx context.Context, args ...string) (string, error) {
+	return execGit(ctx, "", c.remote, remoteConfig(c.remote), append([]string{"--git-dir=" + c.dir}, args...)...)
+}
+
+func remoteConfig(remote string) [][2]string {
+	u, err := url.Parse(remote)
+	if err != nil || u.User == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return [][2]string{{"remote.origin.url", remote}}
+	}
+	pass, _ := u.User.Password()
+	auth := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pass))
+	u.User = nil
+	return [][2]string{
+		{"remote.origin.url", u.String()},
+		{"http.extraHeader", "Authorization: Basic " + auth},
+	}
 }
 
 type remoteState struct {
@@ -144,10 +185,10 @@ func (c *cache) fetch(ctx context.Context, refspecs ...string) (string, error) {
 	if err := c.prepare(ctx); err != nil {
 		return "", err
 	}
-	if _, err := c.git(ctx, append([]string{"fetch", "--prune", "--no-tags", "--quiet", "--", c.remote}, refspecs...)...); err != nil {
+	if _, err := c.gitRemote(ctx, append([]string{"fetch", "--prune", "--no-tags", "--quiet", "origin"}, refspecs...)...); err != nil {
 		return "", err
 	}
-	out, err := c.git(ctx, "ls-remote", "--symref", "--", c.remote, "HEAD")
+	out, err := c.gitRemote(ctx, "ls-remote", "--symref", "origin", "HEAD")
 	if err != nil {
 		return "", err
 	}
@@ -226,7 +267,7 @@ func (c *cache) syncModule(ctx context.Context) (string, error) {
 func (c *cache) fetchCommit(ctx context.Context, sha string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, err := c.git(ctx, "fetch", "--no-tags", "--quiet", "--", c.remote, sha)
+	_, err := c.gitRemote(ctx, "fetch", "--no-tags", "--quiet", "origin", sha)
 	return err
 }
 
@@ -250,7 +291,7 @@ func (c *cache) export(ctx context.Context, sha, dst string) error {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return err
 	}
-	_, err = runGitEnv(ctx, "", c.remote, []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")},
+	_, err = execGitEnv(ctx, "", c.remote, nil, []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")},
 		"--git-dir="+c.dir, "--work-tree="+dst, "read-tree", "--reset", "-u", sha)
 	return err
 }
