@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,8 @@ import (
 )
 
 const SeedEnv = "seed"
+
+const httpTimeout = 10 * time.Minute
 
 type Action string
 
@@ -45,6 +48,11 @@ type Engine struct {
 	beforeSwap func(env string, slot int) error
 	link       func(oldname, newname string) error
 	fileSem    chan struct{}
+	modSem     chan struct{}
+	http       *http.Client
+	memo       *memo
+	runCtx     context.Context
+	modules    bool
 
 	mu     sync.Mutex
 	caches map[string]*cache
@@ -68,6 +76,10 @@ func New(cfg *config.Config, opts ...Option) *Engine {
 		caches:  map[string]*cache{},
 		link:    os.Link,
 		fileSem: make(chan struct{}, max(cfg.G10kng.Workers, 1)),
+		modSem:  make(chan struct{}, max(cfg.G10kng.Workers, 1)),
+		http:    &http.Client{Timeout: httpTimeout},
+		memo:    newMemo(),
+		runCtx:  context.Background(),
 	}
 	for _, o := range opts {
 		o(e)
@@ -114,6 +126,7 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		return nil, err
 	}
 	defer unlock()
+	e.memo, e.runCtx = newMemo(), ctx
 
 	results := e.removeStaleTmp()
 	envs := map[string][]envRef{}
@@ -239,18 +252,30 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 		return fail(err)
 	}
 	if m := st.metas[st.current]; m != nil && m.SHA == ref.sha {
-		res.Action, res.Slot = ActionUnchanged, st.current
-		return res
-	}
-	if n := st.reusable(ref.dir, ref.sha); n > 0 {
-		res.Slot = n
-		m := st.metas[n]
-		if err := e.activate(ref, m); err != nil {
+		fresh, err := e.modulesFresh(ctx, ref, m)
+		if err != nil {
 			return fail(err)
 		}
-		res.Action = ActionRestored
-		e.log.Info("restored", "env", ref.name, "slot", n, "sha", ref.sha)
-		return res
+		if fresh {
+			res.Action, res.Slot = ActionUnchanged, st.current
+			return res
+		}
+	}
+	if n := st.reusable(ref.dir, ref.sha); n > 0 {
+		m := st.metas[n]
+		fresh, err := e.modulesFresh(ctx, ref, m)
+		if err != nil {
+			return fail(err)
+		}
+		if fresh {
+			res.Slot = n
+			if err := e.activate(ref, m); err != nil {
+				return fail(err)
+			}
+			res.Action = ActionRestored
+			e.log.Info("restored", "env", ref.name, "slot", n, "sha", ref.sha)
+			return res
+		}
 	}
 	n, err := nextSlot(ref.dir)
 	if err != nil {
@@ -268,7 +293,7 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 	if err := syncFS(b.Dir); err != nil {
 		return fail(fmt.Errorf("sync slot: %w", err))
 	}
-	m := &Metadata{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, CreatedAt: e.now()}
+	m := &Metadata{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, CreatedAt: e.now(), Modules: b.Modules}
 	if err := e.activate(ref, m); err != nil {
 		return fail(err)
 	}

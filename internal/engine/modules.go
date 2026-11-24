@@ -1,0 +1,398 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/IUCLabs/g10kng/internal/config"
+	"github.com/IUCLabs/g10kng/internal/forge"
+	"github.com/IUCLabs/g10kng/internal/puppetfile"
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	ModuleGit   = "git"
+	ModuleForge = "forge"
+)
+
+// ModuleRecord is how one Puppetfile module resolved in a slot. Two slots
+// whose records match hold identical module contents at Path.
+type ModuleRecord struct {
+	Name    string `yaml:"name"`
+	Path    string `yaml:"path"`
+	Type    string `yaml:"type"`
+	Source  string `yaml:"source"`
+	SHA     string `yaml:"sha,omitempty"`
+	Version string `yaml:"version,omitempty"`
+}
+
+// WithModules deploys the slot's Puppetfile modules as a build step, ordered
+// among WithSteps steps by option position.
+func WithModules() Option {
+	return func(e *Engine) {
+		e.modules = true
+		e.steps = append(e.steps, e.deployModules)
+	}
+}
+
+var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// memo runs each keyed call once per deploy and shares its result, so a
+// module remote or Forge release used by many environments is fetched once.
+// Calls run under the deploy's context: one environment failing must not
+// cancel a fetch another environment is waiting on.
+type memo struct {
+	mu    sync.Mutex
+	calls map[string]*memoCall
+}
+
+type memoCall struct {
+	once sync.Once
+	val  string
+	err  error
+}
+
+func newMemo() *memo { return &memo{calls: map[string]*memoCall{}} }
+
+func (m *memo) do(key string, fn func() (string, error)) (string, error) {
+	m.mu.Lock()
+	c, ok := m.calls[key]
+	if !ok {
+		c = &memoCall{}
+		m.calls[key] = c
+	}
+	m.mu.Unlock()
+	c.once.Do(func() { c.val, c.err = fn() })
+	return c.val, c.err
+}
+
+func (e *Engine) forgeClient() *forge.Client {
+	key := forge.CacheKey(e.cfg.Forge.BaseURL)
+	return &forge.Client{
+		BaseURL:  e.cfg.Forge.BaseURL,
+		HTTP:     e.http,
+		CacheDir: filepath.Join(e.cfg.CacheDir, "forge", config.SanitizeEnvName(key)),
+	}
+}
+
+func (e *Engine) deployModules(ctx context.Context, b *Build) error {
+	pf, err := readPuppetfile(func() ([]byte, error) { return os.ReadFile(filepath.Join(b.Dir, "Puppetfile")) })
+	if err != nil {
+		return err
+	}
+	seed, err := e.seedModules(b)
+	if err != nil {
+		return fmt.Errorf("read seed modules: %w", err)
+	}
+	recs, err := e.resolveModules(ctx, pf, b.Branch, seed)
+	if err != nil {
+		return err
+	}
+
+	want := map[string]bool{}
+	for _, r := range recs {
+		want[r.Path] = true
+	}
+	for p := range seed {
+		if want[p] {
+			continue
+		}
+		if err := removeModuleDir(b.Dir, p); err != nil {
+			return fmt.Errorf("remove module %s: %w", p, err)
+		}
+	}
+	var todo []int
+	for i, r := range recs {
+		if old, ok := seed[r.Path]; ok && old == r {
+			if fi, err := os.Lstat(filepath.Join(b.Dir, r.Path)); err == nil && fi.IsDir() {
+				continue
+			}
+		}
+		todo = append(todo, i)
+	}
+	err = e.eachModule(ctx, todo, func(ctx context.Context, i int) error {
+		m := pf.Modules[i]
+		if err := e.materialise(ctx, b.Dir, m, recs[i]); err != nil {
+			return fmt.Errorf("module %s (Puppetfile line %d): %w", m.Name, m.Line, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	b.Modules = recs
+	return nil
+}
+
+// seedModules returns the seed slot's module records by path when this slot
+// was hardlinked from it, so unchanged modules can stay shared.
+func readPuppetfile(read func() ([]byte, error)) (*puppetfile.Puppetfile, error) {
+	data, err := read()
+	if errors.Is(err, fs.ErrNotExist) {
+		return &puppetfile.Puppetfile{ModuleDir: puppetfile.DefaultModuleDir}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	pf, err := puppetfile.Parse(string(data))
+	if err != nil {
+		return nil, fmt.Errorf("parse Puppetfile: %w", err)
+	}
+	return pf, nil
+}
+
+// resolveModules pins every module of pf. prev supplies the version kept by
+// Forge modules declared without one.
+func (e *Engine) resolveModules(ctx context.Context, pf *puppetfile.Puppetfile, branch string, prev map[string]ModuleRecord) ([]ModuleRecord, error) {
+	recs := make([]ModuleRecord, len(pf.Modules))
+	all := make([]int, len(pf.Modules))
+	for i := range all {
+		all[i] = i
+	}
+	err := e.eachModule(ctx, all, func(ctx context.Context, i int) error {
+		m := pf.Modules[i]
+		rec, err := e.resolveModule(ctx, branch, m, m.Dir(pf.ModuleDir), prev)
+		if err != nil {
+			return fmt.Errorf("module %s (Puppetfile line %d): %w", m.Name, m.Line, err)
+		}
+		recs[i] = rec
+		return nil
+	})
+	return recs, err
+}
+
+// modulesFresh reports whether slot metadata m still matches what its
+// Puppetfile resolves to now, so a slot whose control sha is unchanged is
+// rebuilt when a module branch, tag or :latest release moved.
+func (e *Engine) modulesFresh(ctx context.Context, ref envRef, m *Metadata) (bool, error) {
+	if !e.modules {
+		return true, nil
+	}
+	pf, err := readPuppetfile(func() ([]byte, error) { return ref.cache.file(ctx, m.SHA, "Puppetfile") })
+	if err != nil {
+		return false, err
+	}
+	prev := map[string]ModuleRecord{}
+	for _, r := range m.Modules {
+		prev[r.Path] = r
+	}
+	recs, err := e.resolveModules(ctx, pf, ref.branch, prev)
+	if err != nil {
+		return false, err
+	}
+	return slices.Equal(recs, m.Modules), nil
+}
+
+func (e *Engine) seedModules(b *Build) (map[string]ModuleRecord, error) {
+	if b.SeedDir == "" || e.cfg.G10kng.SeedMode == config.SeedModeCheckout {
+		return nil, nil
+	}
+	n, isMeta, ok := slotNumber(filepath.Base(b.SeedDir))
+	if !ok || isMeta {
+		return nil, fmt.Errorf("%s is not a slot dir", b.SeedDir)
+	}
+	data, err := os.ReadFile(metaPath(filepath.Dir(b.SeedDir), n))
+	if err != nil {
+		return nil, err
+	}
+	var m Metadata
+	if err := yaml.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	out := map[string]ModuleRecord{}
+	for _, r := range m.Modules {
+		out[r.Path] = r
+	}
+	return out, nil
+}
+
+func (e *Engine) eachModule(ctx context.Context, idx []int, fn func(context.Context, int) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		once     sync.Once
+		firstErr error
+	)
+	for _, i := range idx {
+		select {
+		case e.modSem <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-e.modSem }()
+			if err := fn(ctx, i); err != nil {
+				once.Do(func() { firstErr = err; cancel() })
+			}
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
+func (e *Engine) resolveModule(ctx context.Context, branch string, m puppetfile.Module, dir string, seed map[string]ModuleRecord) (ModuleRecord, error) {
+	if m.Kind == puppetfile.KindForge {
+		return e.resolveForge(ctx, m, dir, seed)
+	}
+	c := e.cacheFor(m.Git)
+	defaultBranch, err := e.memo.do("git\x00"+c.dir, func() (string, error) { return c.syncModule(e.runCtx) })
+	if err != nil {
+		return ModuleRecord{}, err
+	}
+	sha, err := resolveRef(ctx, c, m, branch, defaultBranch)
+	if err != nil {
+		return ModuleRecord{}, err
+	}
+	return ModuleRecord{Name: m.Name, Path: dir, Type: ModuleGit, Source: redactURL(m.Git), SHA: sha}, nil
+}
+
+func resolveRef(ctx context.Context, c *cache, m puppetfile.Module, envBranch, defaultBranch string) (string, error) {
+	if strings.HasPrefix(m.Ref, "-") {
+		return "", fmt.Errorf("invalid ref %q", m.Ref)
+	}
+	var candidates []string
+	switch {
+	case m.ControlBranch:
+		candidates = []string{"refs/heads/" + envBranch}
+		if m.DefaultBranch != "" {
+			candidates = append(candidates, "refs/heads/"+m.DefaultBranch)
+		}
+	case m.RefType == puppetfile.RefBranch:
+		candidates = []string{"refs/heads/" + m.Ref}
+	case m.RefType == puppetfile.RefTag:
+		candidates = []string{"refs/tags/" + m.Ref}
+	case m.RefType == puppetfile.RefCommit:
+		candidates = []string{m.Ref}
+	case m.RefType == puppetfile.RefRef:
+		candidates = []string{"refs/tags/" + m.Ref, "refs/heads/" + m.Ref, m.Ref}
+	default:
+		if defaultBranch == "" {
+			return "", errors.New("no ref given and the remote has no default branch")
+		}
+		candidates = []string{"refs/heads/" + defaultBranch}
+	}
+	for _, rev := range candidates {
+		if sha := c.commit(ctx, rev); sha != "" {
+			return sha, nil
+		}
+	}
+	if (m.RefType == puppetfile.RefCommit || m.RefType == puppetfile.RefRef) && fullSHA.MatchString(m.Ref) {
+		if err := c.fetchCommit(ctx, m.Ref); err != nil {
+			return "", err
+		}
+		if sha := c.commit(ctx, m.Ref); sha != "" {
+			return sha, nil
+		}
+	}
+	if m.ControlBranch {
+		if m.DefaultBranch == "" {
+			return "", fmt.Errorf("branch %q not found and no :default_branch set", envBranch)
+		}
+		return "", fmt.Errorf("neither branch %q nor default branch %q found", envBranch, m.DefaultBranch)
+	}
+	return "", fmt.Errorf("%s %q not found", refKind(m.RefType), m.Ref)
+}
+
+func refKind(t puppetfile.RefType) string {
+	if t == puppetfile.RefNone {
+		return "ref"
+	}
+	return string(t)
+}
+
+func (e *Engine) resolveForge(ctx context.Context, m puppetfile.Module, dir string, seed map[string]ModuleRecord) (ModuleRecord, error) {
+	client := e.forgeClient()
+	rec := ModuleRecord{Name: m.Slug(), Path: dir, Type: ModuleForge, Source: forge.CacheKey(client.BaseURL), Version: m.Version}
+	if rec.Version == "" {
+		if old, ok := seed[dir]; ok && old.Type == rec.Type && old.Name == rec.Name && old.Source == rec.Source {
+			rec.Version = old.Version
+			return rec, nil
+		}
+		rec.Version = puppetfile.VersionLatest
+	}
+	if rec.Version == puppetfile.VersionLatest {
+		v, err := e.memo.do("latest\x00"+rec.Name, func() (string, error) { return client.Latest(e.runCtx, rec.Name) })
+		if err != nil {
+			return rec, err
+		}
+		rec.Version = v
+	}
+	return rec, nil
+}
+
+func (e *Engine) materialise(ctx context.Context, slot string, m puppetfile.Module, rec ModuleRecord) error {
+	if err := removeModuleDir(slot, rec.Path); err != nil {
+		return err
+	}
+	dst := filepath.Join(slot, filepath.FromSlash(rec.Path))
+	if rec.Type == ModuleGit {
+		return e.cacheFor(m.Git).export(ctx, rec.SHA, dst)
+	}
+	client := e.forgeClient()
+	tarball, err := e.memo.do("tarball\x00"+rec.Name+"\x00"+rec.Version, func() (string, error) {
+		return client.Tarball(e.runCtx, rec.Name, rec.Version)
+	})
+	if err != nil {
+		return err
+	}
+	return forge.Extract(tarball, dst)
+}
+
+// removeModuleDir unlinks a module tree from the slot. Files may be hardlinks
+// shared with the seed; unlinking leaves the seed's copy intact. A path that
+// leaves the slot or crosses a symlink is refused.
+func removeModuleDir(slot, rel string) error {
+	if err := checkModulePath(slot, rel); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Join(slot, filepath.FromSlash(rel)))
+}
+
+func checkModulePath(slot, rel string) error {
+	clean := path.Clean(rel)
+	if rel == "" || path.IsAbs(rel) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || clean == ".git" || strings.HasPrefix(clean, ".git/") {
+		return fmt.Errorf("module path %q is outside the environment", rel)
+	}
+	dir := slot
+	parts := strings.Split(clean, "/")
+	for _, part := range parts[:len(parts)-1] {
+		dir = filepath.Join(dir, part)
+		fi, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("module path %q crosses a symlink", rel)
+		}
+	}
+	return nil
+}
+
+// redactURL strips credentials so a module source can be persisted.
+func redactURL(remote string) string {
+	u, err := url.Parse(remote)
+	if err != nil || u.User == nil {
+		return remote
+	}
+	u.User = nil
+	return u.String()
+}

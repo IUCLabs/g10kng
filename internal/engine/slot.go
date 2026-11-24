@@ -21,14 +21,15 @@ const (
 )
 
 type Metadata struct {
-	Env       string     `yaml:"env"`
-	Branch    string     `yaml:"branch"`
-	Source    string     `yaml:"source"`
-	SHA       string     `yaml:"sha"`
-	Slot      int        `yaml:"slot"`
-	State     State      `yaml:"state"`
-	CreatedAt time.Time  `yaml:"created_at"`
-	RetiredAt *time.Time `yaml:"retired_at,omitempty"`
+	Env       string         `yaml:"env"`
+	Branch    string         `yaml:"branch"`
+	Source    string         `yaml:"source"`
+	SHA       string         `yaml:"sha"`
+	Slot      int            `yaml:"slot"`
+	State     State          `yaml:"state"`
+	CreatedAt time.Time      `yaml:"created_at"`
+	RetiredAt *time.Time     `yaml:"retired_at,omitempty"`
+	Modules   []ModuleRecord `yaml:"modules,omitempty"`
 }
 
 var ErrNotSymlink = errors.New("exists and is not a symlink; refusing to replace it")

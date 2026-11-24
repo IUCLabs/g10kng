@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -46,7 +47,7 @@ func TestFirstDeploy(t *testing.T) {
 	}
 	m := f.meta(f.envDir("benvin_foo_bar"), 1)
 	want := Metadata{Env: "benvin_foo_bar", Branch: "benvin/foo-bar", Source: "control", SHA: r.sha("benvin/foo-bar"), Slot: 1, State: StateCurrent, CreatedAt: f.clock}
-	if m != want {
+	if !reflect.DeepEqual(m, want) {
 		t.Errorf("metadata = %+v, want %+v", m, want)
 	}
 	slot := f.slot("benvin_foo_bar", 1)

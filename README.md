@@ -69,6 +69,35 @@ Environment names are the branch with every non-word character replaced by `_`
 (`benvin/foo-bar` -> `benvin_foo_bar`), prefixed with `<prefix>_` when the
 source sets `prefix` (`true` uses the source name).
 
+## Puppetfile modules
+
+Each slot's `Puppetfile` is parsed without Ruby: `forge`, `moduledir` and
+`mod` with `=>` or `key:` options, over multiple lines. Anything else fails
+the slot with the offending line.
+
+```ruby
+moduledir 'external_modules'                 # relative to the environment
+mod 'puppetlabs-stdlib', '9.7.0'              # or 'puppetlabs/stdlib', :latest
+mod 'bind', :git => 'https://git.example.com/bind.git', :tag => '1.0'
+mod 'hiera', git: 'https://git.example.com/hiera.git',
+  branch: :control_branch, default_branch: 'main'
+```
+
+Git modules take one of `:ref`, `:tag`, `:branch` or `:commit` (default: the
+remote's default branch) plus `:install_path`; they are exported from a bare
+cache without `.git`. Forge modules download from `forge.baseurl` (the
+Puppetfile's `forge` line is ignored), are cached under
+`<cachedir>/forge/` and verified against the API's checksum. A Forge module
+without a version keeps the version it already has and only resolves the
+latest release when new. Tarball entries escaping the module, absolute paths
+and device files are rejected.
+
+Every slot records its resolved modules in its metadata. A module resolving
+the same as in the seed stays hardlinked; changed and new ones are unlinked
+and deployed fresh, removed ones deleted. Each module remote and release is
+fetched at most once per run. An environment whose control sha is unchanged
+is still rebuilt when a module branch, tag or `:latest` release moved.
+
 ## Layout
 
 ```
