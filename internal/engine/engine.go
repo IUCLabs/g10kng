@@ -44,6 +44,7 @@ type Engine struct {
 	now        func() time.Time
 	beforeSwap func(env string, slot int) error
 	link       func(oldname, newname string) error
+	remove     func(name string) error
 	fileSem    chan struct{}
 
 	mu     sync.Mutex
@@ -67,6 +68,7 @@ func New(cfg *config.Config, opts ...Option) *Engine {
 		now:     func() time.Time { return time.Now().UTC() },
 		caches:  map[string]*cache{},
 		link:    os.Link,
+		remove:  os.Remove,
 		fileSem: make(chan struct{}, max(cfg.G10kng.Workers, 1)),
 	}
 	for _, o := range opts {
@@ -403,13 +405,16 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 		}
 		var envErrs []error
 		for _, l := range ls {
-			if err := os.Remove(l); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := e.remove(l); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				envErrs = append(envErrs, err)
 			}
 		}
-		st, err := e.reconcile(envRef{name: name, dir: dir})
-		if err != nil {
-			envErrs = append(envErrs, err)
+		var st envState
+		if len(envErrs) == 0 {
+			st, err = e.reconcile(envRef{name: name, dir: dir})
+			if err != nil {
+				envErrs = append(envErrs, err)
+			}
 		}
 		switch {
 		case len(envErrs) > 0:

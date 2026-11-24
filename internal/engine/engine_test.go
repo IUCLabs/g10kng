@@ -603,6 +603,80 @@ func TestDeletedBranchIsUnlinkedAndRetired(t *testing.T) {
 	}
 }
 
+func TestFailedSourceKeepsItsEnvsWhileHealthySourceRetires(t *testing.T) {
+	r := newBranchedRemote(t)
+	other := newBranchedRemote(t)
+	f := newFixture(t, r)
+	raw := "sources:\n  control:\n    remote: " + r.dir + "\n    basedir: " + f.basedir +
+		"\n  other:\n    remote: " + other.dir + "\n    basedir: " + f.basedir + "\n    prefix: true\n" +
+		"g10kng:\n  data_dir: " + f.dataDir + "\n  workers: 4\n"
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cfg = cfg
+	e := f.engine()
+	f.mustDeploy(e)
+
+	if err := os.Rename(other.dir, other.dir+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, r.dir, "branch", "-D", "benvin/foo-bar")
+	f.clock = f.clock.Add(time.Hour)
+	res := f.deploy(e)
+	if res["seed/other"].Action != ActionFailed {
+		t.Errorf("seed/other = %+v, want failed", res["seed/other"])
+	}
+	for _, env := range []string{"other_main", "other_benvin_foo_bar"} {
+		if got, ok := res[env]; ok {
+			t.Errorf("%s reported %+v", env, got)
+		}
+		if f.target(env) != f.slot(env, 1) {
+			t.Errorf("%s link = %s", env, f.target(env))
+		}
+		if m := f.meta(f.envDir(env), 1); m.State != StateCurrent {
+			t.Errorf("%s metadata = %+v", env, m)
+		}
+	}
+	if res["benvin_foo_bar"].Action != ActionRemoved {
+		t.Errorf("benvin_foo_bar = %+v", res["benvin_foo_bar"])
+	}
+	if exists(f.link("benvin_foo_bar")) {
+		t.Error("benvin_foo_bar link not removed")
+	}
+	if m := f.meta(f.envDir("benvin_foo_bar"), 1); m.State != StateRetired || !m.RetiredAt.Equal(f.clock) {
+		t.Errorf("benvin_foo_bar metadata = %+v", m)
+	}
+	if res["main"].Action != ActionUnchanged {
+		t.Errorf("main = %+v", res["main"])
+	}
+}
+
+func TestUnlinkFailureKeepsSlotCurrent(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+
+	gitT(t, r.dir, "branch", "-D", "benvin/foo-bar")
+	e.remove = func(string) error { return syscall.EACCES }
+	res := f.deploy(e)
+	if got := res["benvin_foo_bar"]; got.Action != ActionFailed || !errors.Is(got.Err, syscall.EACCES) {
+		t.Errorf("result = %+v", got)
+	}
+	if f.target("benvin_foo_bar") != f.slot("benvin_foo_bar", 1) {
+		t.Errorf("link = %s", f.target("benvin_foo_bar"))
+	}
+	if m := f.meta(f.envDir("benvin_foo_bar"), 1); m.State != StateCurrent || m.RetiredAt != nil {
+		t.Errorf("still-linked slot retired: %+v", m)
+	}
+
+	e.remove = os.Remove
+	if res := f.mustDeploy(e); res["benvin_foo_bar"].Action != ActionRemoved {
+		t.Errorf("retry = %+v", res["benvin_foo_bar"])
+	}
+}
+
 func TestDanglingLinkRebuilds(t *testing.T) {
 	r := newRemote(t, baseFiles)
 	f := newFixture(t, r)
