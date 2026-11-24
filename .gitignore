@@ -1,0 +1,5 @@
+# built binary (repo root)
+/g10kng
+# cross-compiled artifacts (e.g. g10kng_linux_amd64)
+/g10kng_*
+dist/
