@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/IUCLabs/g10kng/internal/config"
 )
 
 var baseFiles = map[string]string{
@@ -341,11 +345,17 @@ func TestFailedBuildLeavesNoMetadataAndSkipsSlot(t *testing.T) {
 	if res["benvin_foo_bar"].Action != ActionFailed || res["main"].Action != ActionDeployed {
 		t.Fatalf("results = %+v", res)
 	}
-	if !exists(f.slot("benvin_foo_bar", 1)) {
-		t.Fatal("failed slot dir should be left for gc")
+	if exists(f.slot("benvin_foo_bar", 1)) {
+		t.Error("failed slot dir not removed at the end of the run")
+	}
+	if wt := gitT(t, "", "--git-dir="+f.cacheDir(), "worktree", "list", "--porcelain"); strings.Contains(wt, f.slot("benvin_foo_bar", 1)) {
+		t.Errorf("failed slot still registered as a worktree:\n%s", wt)
 	}
 	if exists(metaPath(f.envDir("benvin_foo_bar"), 1)) || exists(f.link("benvin_foo_bar")) {
 		t.Fatal("failed build wrote metadata or a link")
+	}
+	if !exists(f.slot("main", 1)) {
+		t.Error("gc removed a good slot")
 	}
 
 	fail = false
@@ -359,6 +369,209 @@ func TestFailedBuildLeavesNoMetadataAndSkipsSlot(t *testing.T) {
 	if exists(metaPath(f.envDir("benvin_foo_bar"), 1)) {
 		t.Error("failed slot gained metadata")
 	}
+}
+
+func TestEmptiedRemoteKeepsLinks(t *testing.T) {
+	for name, break_ := range map[string]func(r *remote){
+		"no branches": func(r *remote) {
+			gitT(t, r.dir, "update-ref", "-d", "refs/heads/benvin/foo-bar")
+			gitT(t, r.dir, "update-ref", "-d", "refs/heads/main")
+		},
+		"no default branch": func(r *remote) {
+			gitT(t, r.dir, "symbolic-ref", "HEAD", "refs/heads/gone")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newBranchedRemote(t)
+			f := newFixture(t, r)
+			e := f.engine()
+			f.mustDeploy(e)
+
+			break_(r)
+			res := f.deploy(e)
+			if res["seed/control"].Action != ActionFailed {
+				t.Errorf("seed = %+v, want failed", res["seed/control"])
+			}
+			for _, env := range []string{"main", "benvin_foo_bar"} {
+				if got, ok := res[env]; ok {
+					t.Errorf("%s reported %+v", env, got)
+				}
+				if f.target(env) != f.slot(env, 1) {
+					t.Errorf("%s link = %s", env, f.target(env))
+				}
+				if m := f.meta(f.envDir(env), 1); m.State != StateCurrent {
+					t.Errorf("%s metadata = %+v", env, m)
+				}
+			}
+		})
+	}
+}
+
+func TestStaleTmpLinkRemoved(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+
+	stale := []string{
+		filepath.Join(f.basedir, ".main"+tmpLinkSuffix),
+		filepath.Join(f.basedir, ".gone"+tmpLinkSuffix),
+		filepath.Join(f.seedDir(), ".current"+tmpLinkSuffix),
+	}
+	for _, p := range stale {
+		if err := os.Symlink(f.slot("main", 1), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(f.basedir, ".keep"+tmpLinkSuffix)
+	if err := os.WriteFile(keep, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := f.mustDeploy(e)
+	for env, got := range res {
+		if got.Action != ActionUnchanged {
+			t.Errorf("%s: %+v", env, got)
+		}
+	}
+	for _, p := range stale {
+		if exists(p) {
+			t.Errorf("stale link %s left behind", p)
+		}
+	}
+	if !exists(keep) {
+		t.Error("removed a regular file that only looks like a temp link")
+	}
+}
+
+func TestParallelMultiEnvDeploy(t *testing.T) {
+	r := newRemote(t, baseFiles)
+	var envs []string
+	for i := range 12 {
+		branch := fmt.Sprintf("feature/%02d", i)
+		r.checkout("-b", branch, "main")
+		r.commit(map[string]string{fmt.Sprintf("site/f%02d.pp", i): "x\n"})
+		envs = append(envs, fmt.Sprintf("feature_%02d", i))
+	}
+	r.checkout("main")
+	f := newFixture(t, r)
+	f.cfg.G10kng.Workers = 4
+	e := f.engine()
+	res := f.mustDeploy(e)
+
+	seed := slotDir(f.seedDir(), 1)
+	for _, env := range append(envs, "main") {
+		if res[env].Action != ActionDeployed {
+			t.Errorf("%s = %+v", env, res[env])
+			continue
+		}
+		slot := f.slot(env, 1)
+		if f.target(env) != slot {
+			t.Errorf("%s link = %s", env, f.target(env))
+		}
+		if !sameInode(t, filepath.Join(seed, "Puppetfile"), filepath.Join(slot, "Puppetfile")) {
+			t.Errorf("%s not hardlinked from seed", env)
+		}
+		f.assertClean(slot)
+	}
+}
+
+func TestStepReplacingFileLeavesSeedUntouched(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	step := func(_ context.Context, b *Build) error {
+		if b.Env != "main" {
+			return nil
+		}
+		p := filepath.Join(b.Dir, "environment.conf")
+		if err := os.Remove(p); err != nil {
+			return err
+		}
+		return os.WriteFile(p, []byte("modulepath = generated\n"), 0o644)
+	}
+	f.mustDeploy(f.engine(WithSteps(step)))
+
+	seedFile := filepath.Join(slotDir(f.seedDir(), 1), "environment.conf")
+	if got := readFile(t, seedFile); got != baseFiles["environment.conf"] {
+		t.Errorf("seed environment.conf = %q", got)
+	}
+	slotFile := filepath.Join(f.slot("main", 1), "environment.conf")
+	if got := readFile(t, slotFile); got != "modulepath = generated\n" {
+		t.Errorf("slot environment.conf = %q", got)
+	}
+	if sameInode(t, seedFile, slotFile) {
+		t.Error("replaced file still shares the seed inode")
+	}
+	if !sameInode(t, seedFile, filepath.Join(f.slot("benvin_foo_bar", 1), "environment.conf")) {
+		t.Error("sibling slot lost its hardlink to the seed")
+	}
+}
+
+func TestLinkFallsBackToCopyOnEMLINK(t *testing.T) {
+	r := newBranchedRemote(t)
+	if err := os.Symlink("a.pp", filepath.Join(r.dir, "site/role/manifests/link.pp")); err != nil {
+		t.Fatal(err)
+	}
+	r.commit(nil)
+	f := newFixture(t, r)
+	e := f.engine()
+	e.link = func(oldname, newname string) error {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EMLINK}
+	}
+	f.mustDeploy(e)
+
+	seed := slotDir(f.seedDir(), 1)
+	slot := f.slot("main", 1)
+	for p := range baseFiles {
+		seedFile, slotFile := filepath.Join(seed, p), filepath.Join(slot, p)
+		if sameInode(t, seedFile, slotFile) {
+			t.Errorf("%s shares the seed inode despite EMLINK", p)
+		}
+		if fi, err := os.Stat(seedFile); err != nil || fi.Sys().(*syscall.Stat_t).Nlink != 1 {
+			t.Errorf("seed %s link count changed: %v", p, err)
+		}
+		if got := readFile(t, slotFile); got != baseFiles[p] {
+			t.Errorf("slot %s = %q", p, got)
+		}
+	}
+	if got, _ := os.Readlink(filepath.Join(slot, "site/role/manifests/link.pp")); got != "a.pp" {
+		t.Errorf("copied symlink = %q", got)
+	}
+	f.assertClean(slot)
+	f.assertClean(seed)
+}
+
+func TestSeedModeCheckout(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	f.cfg.G10kng.SeedMode = config.SeedModeCheckout
+	e := f.engine()
+	var seedDirs []string
+	e.steps = append(e.steps, func(_ context.Context, b *Build) error {
+		if b.Env == "main" {
+			seedDirs = append(seedDirs, b.SeedDir)
+		}
+		return nil
+	})
+	f.mustDeploy(e)
+
+	seed := slotDir(f.seedDir(), 1)
+	if len(seedDirs) != 1 || seedDirs[0] != seed {
+		t.Errorf("step saw seed dirs %v, want %s", seedDirs, seed)
+	}
+	for _, env := range []string{"main", "benvin_foo_bar"} {
+		slot := f.slot(env, 1)
+		if sameInode(t, filepath.Join(seed, "Puppetfile"), filepath.Join(slot, "Puppetfile")) {
+			t.Errorf("%s hardlinked from seed in checkout mode", env)
+		}
+		if f.target(env) != slot {
+			t.Errorf("%s link = %s", env, f.target(env))
+		}
+		f.assertClean(slot)
+	}
+	if got := readFile(t, filepath.Join(f.slot("benvin_foo_bar", 1), "data/branch.yaml")); got != "---\nbranch: true\n" {
+		t.Errorf("branch file = %q", got)
+	}
+	f.assertClean(seed)
 }
 
 func TestDeletedBranchIsUnlinkedAndRetired(t *testing.T) {
@@ -481,6 +694,36 @@ func TestStatus(t *testing.T) {
 		t.Errorf("seed/control#2 = %+v", row)
 	}
 	if len(rows) != 5 {
+		t.Errorf("rows = %+v", rows)
+	}
+}
+
+func TestStatusReportsInvalidEnvAndContinues(t *testing.T) {
+	r := newBranchedRemote(t)
+	f := newFixture(t, r)
+	e := f.engine()
+	f.mustDeploy(e)
+	if err := os.Remove(f.link("benvin_foo_bar")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(f.link("benvin_foo_bar"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := e.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var invalid, main bool
+	for _, row := range rows {
+		switch {
+		case row.Env == "benvin_foo_bar":
+			invalid = row.State == "invalid" && strings.Contains(row.Target, "not a symlink")
+		case row.Env == "main" && row.State == "current":
+			main = true
+		}
+	}
+	if !invalid || !main {
 		t.Errorf("rows = %+v", rows)
 	}
 }

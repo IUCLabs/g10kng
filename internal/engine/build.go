@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+
+	"github.com/IUCLabs/g10kng/internal/config"
+	"golang.org/x/sys/unix"
 )
 
 // Build describes a slot under construction. Steps run after the checkout and
@@ -24,14 +27,17 @@ type Build struct {
 	SeedDir string
 }
 
+// BuildStep runs inside a slot whose files may be hardlinks shared with the
+// seed and sibling slots: a step must unlink and create a file to change it,
+// never write to an existing path in place.
 type BuildStep func(ctx context.Context, b *Build) error
 
 func (e *Engine) build(ctx context.Context, c *cache, b *Build) error {
 	if err := c.addWorktree(ctx, b.Dir, b.SHA); err != nil {
 		return err
 	}
-	if b.SeedDir != "" {
-		if err := linkTree(ctx, b.SeedDir, b.Dir, e.cfg.G10kng.Workers); err != nil {
+	if b.SeedDir != "" && e.cfg.G10kng.SeedMode != config.SeedModeCheckout {
+		if err := linkTree(ctx, b.SeedDir, b.Dir, e.fileSem, e.link); err != nil {
 			return fmt.Errorf("hardlink from seed: %w", err)
 		}
 		if err := copySeedIndex(b.SeedDir, b.Dir); err != nil {
@@ -72,12 +78,11 @@ func copySeedIndex(seedDir, dstDir string) error {
 }
 
 // linkTree hardlinks every file under src (except its top-level .git) into
-// dst. Directories are created fresh so each slot owns its own dirents.
-func linkTree(ctx context.Context, src, dst string, workers int) error {
+// dst. Directories are created fresh so each slot owns its own dirents. sem
+// bounds file operations across every concurrent linkTree of a deploy.
+func linkTree(ctx context.Context, src, dst string, sem chan struct{}, link func(string, string) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type job struct{ src, dst string }
-	jobs := make(chan job, 4096)
 	var (
 		wg       sync.WaitGroup
 		once     sync.Once
@@ -85,18 +90,6 @@ func linkTree(ctx context.Context, src, dst string, workers int) error {
 	)
 	fail := func(err error) {
 		once.Do(func() { firstErr = err; cancel() })
-	}
-	for range max(workers, 1) {
-		wg.Go(func() {
-			for j := range jobs {
-				if ctx.Err() != nil {
-					continue
-				}
-				if err := linkFile(j.src, j.dst); err != nil {
-					fail(err)
-				}
-			}
-		})
 	}
 	type dirMode struct {
 		path string
@@ -133,13 +126,18 @@ func linkTree(ctx context.Context, src, dst string, workers int) error {
 			return nil
 		}
 		select {
-		case jobs <- job{p, target}:
-			return nil
+		case sem <- struct{}{}:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if err := linkFile(link, p, target); err != nil {
+				fail(err)
+			}
+		})
+		return nil
 	})
-	close(jobs)
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
@@ -155,8 +153,8 @@ func linkTree(ctx context.Context, src, dst string, workers int) error {
 	return nil
 }
 
-func linkFile(src, dst string) error {
-	err := os.Link(src, dst)
+func linkFile(link func(string, string) error, src, dst string) error {
+	err := link(src, dst)
 	if errors.Is(err, syscall.EMLINK) {
 		return copyFile(src, dst)
 	}
@@ -189,4 +187,15 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// syncFS flushes the filesystem holding dir, so every file of a freshly built
+// slot is durable before metadata and the link make it visible.
+func syncFS(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return unix.Syncfs(int(f.Fd()))
 }

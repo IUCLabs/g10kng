@@ -51,20 +51,34 @@ func slotNumber(name string) (n int, isMeta bool, ok bool) {
 	return n, isMeta, true
 }
 
-// nextSlot skips every number already used by a slot dir or metadata file, so
-// leftovers of failed builds are never reused.
+const lastSlotFile = ".last-slot"
+
+// nextSlot skips every number already used by a slot dir, metadata file or
+// an earlier build recorded in .last-slot, so a number is never reused even
+// after gc removed the failed slot that held it.
 func nextSlot(envDir string) (int, error) {
 	entries, err := os.ReadDir(envDir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return 0, err
 	}
 	highest := 0
+	data, err := os.ReadFile(filepath.Join(envDir, lastSlotFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, err
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && n > 0 {
+		highest = n
+	}
 	for _, e := range entries {
 		if n, _, ok := slotNumber(e.Name()); ok && n > highest {
 			highest = n
 		}
 	}
 	return highest + 1, nil
+}
+
+func writeLastSlot(envDir string, n int) error {
+	return writeFileAtomic(filepath.Join(envDir, lastSlotFile), []byte(strconv.Itoa(n)+"\n"))
 }
 
 func loadMetas(envDir string) (map[int]*Metadata, error) {
@@ -180,7 +194,7 @@ func swapLink(link, target string) error {
 	if fi, err := os.Lstat(link); err == nil && fi.Mode()&fs.ModeSymlink == 0 {
 		return fmt.Errorf("%s %w", link, ErrNotSymlink)
 	}
-	tmp := filepath.Join(dir, "."+filepath.Base(link)+".g10kng-tmp")
+	tmp := filepath.Join(dir, "."+filepath.Base(link)+tmpLinkSuffix)
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,6 +41,12 @@ func gitEnv() []string {
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitRedacted(ctx, dir, "", args...)
+}
+
+// runGitRedacted replaces secret in git's stderr so a remote URL carrying
+// credentials never reaches an error message.
+func runGitRedacted(ctx context.Context, dir, secret string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = gitEnv()
@@ -47,7 +54,11 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", gitSubcommand(args), err, strings.TrimSpace(stderr.String()))
+		msg := stderr.String()
+		if secret != "" {
+			msg = strings.ReplaceAll(msg, secret, "<remote>")
+		}
+		return "", fmt.Errorf("git %s: %w: %s", gitSubcommand(args), err, strings.TrimSpace(msg))
 	}
 	return stdout.String(), nil
 }
@@ -73,8 +84,9 @@ type cache struct {
 
 // Worktrees share this config. trustctime=false lets a slot reuse the seed's
 // index: hardlinking bumps ctime on the shared inode, everything else matches.
+// No remote is configured: the URL is passed per fetch so it never lands on
+// disk.
 var cacheSettings = [][2]string{
-	{"remote.origin.fetch", "+refs/heads/*:refs/heads/*"},
 	{"core.trustctime", "false"},
 	{"core.untrackedCache", "false"},
 	{"core.splitIndex", "false"},
@@ -82,11 +94,15 @@ var cacheSettings = [][2]string{
 }
 
 func cacheDir(cachedir, remote string) string {
+	if u, err := url.Parse(remote); err == nil && u.User != nil {
+		u.User = nil
+		remote = u.String()
+	}
 	return filepath.Join(cachedir, config.SanitizeEnvName(remote)+".git")
 }
 
 func (c *cache) git(ctx context.Context, args ...string) (string, error) {
-	return runGit(ctx, "", append([]string{"--git-dir=" + c.dir}, args...)...)
+	return runGitRedacted(ctx, "", c.remote, append([]string{"--git-dir=" + c.dir}, args...)...)
 }
 
 type remoteState struct {
@@ -106,16 +122,20 @@ func (c *cache) sync(ctx context.Context) (remoteState, error) {
 			return st, err
 		}
 	}
-	settings := append([][2]string{{"remote.origin.url", c.remote}}, cacheSettings...)
-	for _, kv := range settings {
+	for _, kv := range cacheSettings {
 		if _, err := c.git(ctx, "config", kv[0], kv[1]); err != nil {
 			return st, err
 		}
 	}
-	if _, err := c.git(ctx, "fetch", "--prune", "--no-tags", "--quiet", "origin"); err != nil {
+	if _, err := c.git(ctx, "config", "--get-regexp", `^remote\.origin\.`); err == nil {
+		if _, err := c.git(ctx, "config", "--remove-section", "remote.origin"); err != nil {
+			return st, err
+		}
+	}
+	if _, err := c.git(ctx, "fetch", "--prune", "--no-tags", "--quiet", "--", c.remote, "+refs/heads/*:refs/heads/*"); err != nil {
 		return st, err
 	}
-	out, err := c.git(ctx, "ls-remote", "--symref", "origin", "HEAD")
+	out, err := c.git(ctx, "ls-remote", "--symref", "--", c.remote, "HEAD")
 	if err != nil {
 		return st, err
 	}
@@ -141,6 +161,16 @@ func (c *cache) addWorktree(ctx context.Context, dir, sha string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, err := c.git(ctx, "worktree", "add", "--no-checkout", "--detach", "--quiet", dir, sha)
+	return err
+}
+
+func (c *cache) pruneWorktrees(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(c.dir, "HEAD")); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	_, err := c.git(ctx, "worktree", "prune")
 	return err
 }
 

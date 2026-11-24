@@ -26,6 +26,12 @@ const (
 	defaultCacheDirComponent = ".cache"
 )
 
+// SeedMode selects how a slot is populated before the target sha is overlaid.
+const (
+	SeedModeHardlink = "hardlink"
+	SeedModeCheckout = "checkout"
+)
+
 type Config struct {
 	CacheDir string
 	Sources  []Source
@@ -49,6 +55,7 @@ type G10kng struct {
 	DataDir           string            `yaml:"data_dir"`
 	RetiredRetention  time.Duration     `yaml:"retired_retention"`
 	Workers           int               `yaml:"workers"`
+	SeedMode          string            `yaml:"seed_mode"`
 	PreHooks          []Hook            `yaml:"pre_hooks"`
 	PostHooks         []Hook            `yaml:"post_hooks"`
 	PuppetserverFlush PuppetserverFlush `yaml:"puppetserver_flush"`
@@ -259,6 +266,9 @@ func (c *Config) applyDefaults() {
 	if g.RetiredRetention == 0 {
 		g.RetiredRetention = DefaultRetiredRetention
 	}
+	if g.SeedMode == "" {
+		g.SeedMode = SeedModeHardlink
+	}
 	for _, hooks := range [][]Hook{g.PreHooks, g.PostHooks} {
 		for i := range hooks {
 			if hooks[i].Timeout == 0 {
@@ -321,6 +331,9 @@ func (c *Config) Validate() error {
 	}
 	if g.Workers < 1 {
 		errs = append(errs, fmt.Errorf("g10kng.workers must be positive, got %d", g.Workers))
+	}
+	if g.SeedMode != SeedModeHardlink && g.SeedMode != SeedModeCheckout {
+		errs = append(errs, fmt.Errorf("g10kng.seed_mode must be %q or %q, got %q", SeedModeHardlink, SeedModeCheckout, g.SeedMode))
 	}
 	seen := map[string]bool{}
 	for _, set := range []struct {

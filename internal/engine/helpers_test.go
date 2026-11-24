@@ -146,6 +146,7 @@ func (f *fixture) mustDeploy(e *Engine, only ...string) map[string]Result {
 
 func (f *fixture) envDir(env string) string      { return filepath.Join(f.dataDir, env) }
 func (f *fixture) seedDir() string               { return filepath.Join(f.dataDir, SeedEnv, "control") }
+func (f *fixture) cacheDir() string              { return cacheDir(f.cfg.CacheDir, f.remote.dir) }
 func (f *fixture) link(env string) string        { return filepath.Join(f.basedir, env) }
 func (f *fixture) slot(env string, n int) string { return slotDir(f.envDir(env), n) }
 

@@ -43,6 +43,8 @@ type Engine struct {
 	steps      []BuildStep
 	now        func() time.Time
 	beforeSwap func(env string, slot int) error
+	link       func(oldname, newname string) error
+	fileSem    chan struct{}
 
 	mu     sync.Mutex
 	caches map[string]*cache
@@ -60,10 +62,12 @@ func WithSteps(steps ...BuildStep) Option {
 
 func New(cfg *config.Config, opts ...Option) *Engine {
 	e := &Engine{
-		cfg:    cfg,
-		log:    slog.New(slog.DiscardHandler),
-		now:    func() time.Time { return time.Now().UTC() },
-		caches: map[string]*cache{},
+		cfg:     cfg,
+		log:     slog.New(slog.DiscardHandler),
+		now:     func() time.Time { return time.Now().UTC() },
+		caches:  map[string]*cache{},
+		link:    os.Link,
+		fileSem: make(chan struct{}, max(cfg.G10kng.Workers, 1)),
 	}
 	for _, o := range opts {
 		o(e)
@@ -111,15 +115,22 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 	}
 	defer unlock()
 
-	var results []Result
+	results := e.removeStaleTmp()
 	envs := map[string][]envRef{}
 	seeds := map[string]string{}
-	allFetched := true
+	failedSources := map[string]bool{}
 	for _, src := range e.cfg.Sources {
 		c := e.cacheFor(src.Remote)
 		st, err := c.sync(ctx)
+		switch {
+		case err != nil:
+		case len(st.branches) == 0:
+			err = errors.New("remote has no branches")
+		case st.branches[st.defaultBranch] == "":
+			err = errors.New("no default branch on remote")
+		}
 		if err != nil {
-			allFetched = false
+			failedSources[src.Name] = true
 			results = append(results, Result{Env: e.seedRef(src).name, Action: ActionFailed, Err: fmt.Errorf("source %s: %w", src.Name, err)})
 			continue
 		}
@@ -131,17 +142,13 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 			})
 		}
 		seed := e.seedRef(src)
-		if sha, ok := st.branches[st.defaultBranch]; ok {
-			seed.branch, seed.sha, seed.cache = st.defaultBranch, sha, c
-			cur, _, _ := readCurrent(seed.link, seed.dir)
-			prev := ""
-			if cur > 0 {
-				prev = slotDir(seed.dir, cur)
-			}
-			results = append(results, e.deployEnv(ctx, seed, prev))
-		} else {
-			results = append(results, Result{Env: seed.name, Action: ActionFailed, Err: fmt.Errorf("source %s: no default branch on remote", src.Name)})
+		seed.branch, seed.sha, seed.cache = st.defaultBranch, st.branches[st.defaultBranch], c
+		cur, _, _ := readCurrent(seed.link, seed.dir)
+		prev := ""
+		if cur > 0 {
+			prev = slotDir(seed.dir, cur)
 		}
+		results = append(results, e.deployEnv(ctx, seed, prev))
 		if cur, _, err := readCurrent(seed.link, seed.dir); err == nil && cur > 0 {
 			seeds[src.Name] = slotDir(seed.dir, cur)
 		}
@@ -177,12 +184,15 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 	}
 	results = append(results, e.deployAll(ctx, queue, seeds)...)
 
-	if len(only) == 0 && allFetched {
-		removed, err := e.removeGone(envs)
+	if len(only) == 0 {
+		removed, err := e.removeGone(envs, failedSources)
 		results = append(results, removed...)
 		if err != nil {
 			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 		}
+	}
+	if err := e.gcFailed(ctx); err != nil {
+		results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 	}
 
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Env < results[j].Env })
@@ -247,10 +257,16 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 		return fail(err)
 	}
 	res.Slot = n
+	if err := writeLastSlot(ref.dir, n); err != nil {
+		return fail(err)
+	}
 	b := &Build{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, Dir: slotDir(ref.dir, n), SeedDir: seedDir}
 	start := time.Now()
 	if err := e.build(ctx, ref.cache, b); err != nil {
 		return fail(err)
+	}
+	if err := syncFS(b.Dir); err != nil {
+		return fail(fmt.Errorf("sync slot: %w", err))
 	}
 	m := &Metadata{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, CreatedAt: e.now()}
 	if err := e.activate(ref, m); err != nil {
@@ -336,8 +352,9 @@ func (e *Engine) reconcile(ref envRef) (envState, error) {
 }
 
 // removeGone unlinks environments no source provides any more and retires
-// their slots; the slot dirs are left for gc.
-func (e *Engine) removeGone(live map[string][]envRef) ([]Result, error) {
+// their slots; the slot dirs are left for gc. An environment whose owning
+// source failed to fetch is kept, since its absence proves nothing.
+func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]bool) ([]Result, error) {
 	links := map[string][]string{}
 	entries, err := os.ReadDir(e.dataDir())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -348,22 +365,27 @@ func (e *Engine) removeGone(live map[string][]envRef) ([]Result, error) {
 			links[ent.Name()] = nil
 		}
 	}
+	var errs []error
 	for _, basedir := range e.basedirs() {
 		entries, err := os.ReadDir(basedir)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		for _, ent := range entries {
-			link := filepath.Join(basedir, ent.Name())
-			if ent.Type()&fs.ModeSymlink == 0 {
+			if ent.Type()&fs.ModeSymlink == 0 || strings.HasPrefix(ent.Name(), ".") {
 				continue
 			}
+			link := filepath.Join(basedir, ent.Name())
 			target, err := os.Readlink(link)
 			if err != nil {
-				return nil, err
+				if !errors.Is(err, fs.ErrNotExist) {
+					errs = append(errs, err)
+				}
+				continue
 			}
 			if filepath.Dir(target) == filepath.Join(e.dataDir(), ent.Name()) {
 				links[ent.Name()] = append(links[ent.Name()], link)
@@ -375,21 +397,164 @@ func (e *Engine) removeGone(live map[string][]envRef) ([]Result, error) {
 		if _, ok := live[name]; ok {
 			continue
 		}
+		dir := filepath.Join(e.dataDir(), name)
+		if len(failedSources) > 0 && !e.ownedByFetched(dir, failedSources) {
+			continue
+		}
+		var envErrs []error
 		for _, l := range ls {
-			if err := os.Remove(l); err != nil {
-				return results, err
+			if err := os.Remove(l); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				envErrs = append(envErrs, err)
 			}
 		}
-		st, err := e.reconcile(envRef{name: name, dir: filepath.Join(e.dataDir(), name)})
+		st, err := e.reconcile(envRef{name: name, dir: dir})
 		if err != nil {
-			return results, err
+			envErrs = append(envErrs, err)
 		}
-		if len(ls) > 0 || st.retired > 0 {
+		switch {
+		case len(envErrs) > 0:
+			results = append(results, Result{Env: name, Action: ActionFailed, Err: errors.Join(envErrs...)})
+		case len(ls) > 0 || st.retired > 0:
 			e.log.Info("removed", "env", name)
 			results = append(results, Result{Env: name, Action: ActionRemoved})
 		}
 	}
-	return results, nil
+	return results, errors.Join(errs...)
+}
+
+// ownedByFetched reports whether every slot of the environment in dir came
+// from a source that fetched this run; unknown ownership counts as not.
+func (e *Engine) ownedByFetched(dir string, failedSources map[string]bool) bool {
+	metas, err := loadMetas(dir)
+	if err != nil || len(metas) == 0 {
+		return false
+	}
+	for _, m := range metas {
+		if m.Source == "" || failedSources[m.Source] {
+			return false
+		}
+	}
+	return true
+}
+
+const tmpLinkSuffix = ".g10kng-tmp"
+
+// removeStaleTmp deletes temporary links a crash left between creating them
+// and renaming them over the real link.
+func (e *Engine) removeStaleTmp() []Result {
+	dirs := e.basedirs()
+	for _, src := range e.cfg.Sources {
+		dirs = append(dirs, e.seedRef(src).dir)
+	}
+	var errs []error
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			if ent.Type()&fs.ModeSymlink == 0 || !strings.HasPrefix(name, ".") || !strings.HasSuffix(name, tmpLinkSuffix) {
+				continue
+			}
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				errs = append(errs, err)
+				continue
+			}
+			e.log.Info("removed stale temporary link", "path", filepath.Join(dir, name))
+		}
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return []Result{{Env: "*", Action: ActionFailed, Err: errors.Join(errs...)}}
+}
+
+// gcFailed removes slot dirs that never got metadata (failed builds) and are
+// not a link target, then prunes their worktree entries from the caches.
+func (e *Engine) gcFailed(ctx context.Context) error {
+	targets := map[string]bool{}
+	var envDirs []string
+	addLinks := func(dir string) error {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, ent := range entries {
+			if ent.Type()&fs.ModeSymlink == 0 {
+				continue
+			}
+			if t, err := os.Readlink(filepath.Join(dir, ent.Name())); err == nil {
+				targets[filepath.Clean(t)] = true
+			}
+		}
+		return nil
+	}
+	var errs []error
+	for _, b := range e.basedirs() {
+		if err := addLinks(b); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, parent := range []string{e.dataDir(), filepath.Join(e.dataDir(), SeedEnv)} {
+		entries, err := os.ReadDir(parent)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") || (parent == e.dataDir() && ent.Name() == SeedEnv) {
+				continue
+			}
+			dir := filepath.Join(parent, ent.Name())
+			envDirs = append(envDirs, dir)
+			if parent != e.dataDir() {
+				if err := addLinks(dir); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+	for _, dir := range envDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, ent := range entries {
+			n, isMeta, ok := slotNumber(ent.Name())
+			if !ok || isMeta || !ent.IsDir() {
+				continue
+			}
+			slot := slotDir(dir, n)
+			if _, err := os.Lstat(metaPath(dir, n)); targets[slot] || !errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err := os.RemoveAll(slot); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			e.log.Info("removed failed slot", "dir", slot)
+		}
+	}
+	e.mu.Lock()
+	caches := make([]*cache, 0, len(e.caches))
+	for _, c := range e.caches {
+		caches = append(caches, c)
+	}
+	e.mu.Unlock()
+	for _, c := range caches {
+		if err := c.pruneWorktrees(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (e *Engine) basedirs() []string {

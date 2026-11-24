@@ -18,7 +18,8 @@ type StatusRow struct {
 }
 
 // Status reports every slot with metadata plus where each link points. It is
-// read-only: metadata is shown as stored, the target column is the truth.
+// read-only: metadata is shown as stored, the target column is the truth. An
+// environment that cannot be read gets one "invalid" row carrying the error.
 func (e *Engine) Status() ([]StatusRow, error) {
 	var refs []envRef
 	for _, src := range e.cfg.Sources {
@@ -35,7 +36,7 @@ func (e *Engine) Status() ([]StatusRow, error) {
 		}
 		ref := envRef{name: name, dir: filepath.Join(e.dataDir(), name)}
 		for _, b := range e.basedirs() {
-			if fi, err := os.Lstat(filepath.Join(b, name)); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			if _, err := os.Lstat(filepath.Join(b, name)); err == nil {
 				ref.link = filepath.Join(b, name)
 				break
 			}
@@ -46,12 +47,13 @@ func (e *Engine) Status() ([]StatusRow, error) {
 	var rows []StatusRow
 	for _, ref := range refs {
 		cur, target, err := readCurrent(ref.link, ref.dir)
-		if err != nil {
-			return nil, err
+		var metas map[int]*Metadata
+		if err == nil {
+			metas, err = loadMetas(ref.dir)
 		}
-		metas, err := loadMetas(ref.dir)
 		if err != nil {
-			return nil, err
+			rows = append(rows, StatusRow{Env: ref.name, State: "invalid", Target: err.Error()})
+			continue
 		}
 		slots := make([]int, 0, len(metas))
 		for n := range metas {
