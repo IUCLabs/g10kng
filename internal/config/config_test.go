@@ -161,6 +161,7 @@ func TestParseErrors(t *testing.T) {
 		{"relative data_dir", minimal + "g10kng:\n  data_dir: data\n", []string{"data_dir must be absolute"}},
 		{"hook without name or command", minimal + "g10kng:\n  pre_hooks:\n    - timeout: 1m\n", []string{"pre_hooks[0].name is required", "pre_hooks[0].command is required"}},
 		{"duplicate hook names", minimal + "g10kng:\n  pre_hooks:\n    - {name: a, command: [x]}\n  post_hooks:\n    - {name: a, command: [y]}\n", []string{`post_hooks[0]: duplicate hook name "a"`}},
+		{"unknown hook placeholder", minimal + "g10kng:\n  post_hooks:\n    - {name: a, command: [x, \"--env={{environment}}\", \"{{slot_dir}}\"]}\n", []string{"post_hooks[0].command: unknown placeholder {{environment}}"}},
 		{"flush missing tls", minimal + "g10kng:\n  puppetserver_flush:\n    enabled: true\n", []string{"flush.cert is required", "flush.key is required", "flush.ca is required"}},
 		{"flush plain http", minimal + "g10kng:\n  puppetserver_flush:\n    enabled: true\n    url: http://p:8140\n    cert: c\n    key: k\n    ca: a\n", []string{"url must be https"}},
 	}

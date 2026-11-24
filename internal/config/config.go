@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -60,6 +62,12 @@ type G10kng struct {
 	PostHooks         []Hook            `yaml:"post_hooks"`
 	PuppetserverFlush PuppetserverFlush `yaml:"puppetserver_flush"`
 }
+
+// HookVars are the {{name}} placeholders expanded in hook commands, each also
+// exported to the hook as G10KNG_<NAME>.
+var HookVars = []string{"env", "branch", "sha", "slot", "slot_dir", "source", "environmentpath"}
+
+var hookPlaceholder = regexp.MustCompile(`\{\{([^{}]*)\}\}`)
 
 type Hook struct {
 	Name    string        `yaml:"name"`
@@ -350,6 +358,13 @@ func (c *Config) Validate() error {
 			seen[h.Name] = true
 			if len(h.Command) == 0 || h.Command[0] == "" {
 				errs = append(errs, fmt.Errorf("%s.command is required", where))
+			}
+			for _, arg := range h.Command {
+				for _, m := range hookPlaceholder.FindAllStringSubmatch(arg, -1) {
+					if !slices.Contains(HookVars, m[1]) {
+						errs = append(errs, fmt.Errorf("%s.command: unknown placeholder %s", where, m[0]))
+					}
+				}
 			}
 			if h.Timeout < 0 {
 				errs = append(errs, fmt.Errorf("%s.timeout must not be negative, got %s", where, h.Timeout))
