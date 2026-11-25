@@ -66,9 +66,13 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 // execGit replaces secret in git's stderr so a remote URL carrying
 // credentials never reaches an error message.
 func execGit(ctx context.Context, dir, secret string, config [][2]string, args ...string) (string, error) {
+	return execGitEnv(ctx, dir, secret, config, nil, args...)
+}
+
+func execGitEnv(ctx context.Context, dir, secret string, config [][2]string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = gitEnv(config)
+	cmd.Env = append(gitEnv(config), env...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = gitWaitDelay
 	var stdout, stderr bytes.Buffer
@@ -151,41 +155,61 @@ type remoteState struct {
 	defaultBranch string
 }
 
-func (c *cache) sync(ctx context.Context) (remoteState, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var st remoteState
+// prepare creates the bare repository if needed and enforces its settings.
+// The caller holds c.mu.
+func (c *cache) prepare(ctx context.Context) error {
 	if _, err := os.Stat(filepath.Join(c.dir, "HEAD")); errors.Is(err, fs.ErrNotExist) {
 		if err := os.MkdirAll(c.dir, 0o755); err != nil {
-			return st, err
+			return err
 		}
 		if _, err := runGit(ctx, "", "init", "--bare", "--quiet", c.dir); err != nil {
-			return st, err
+			return err
 		}
 	}
 	for _, kv := range cacheSettings {
 		if _, err := c.git(ctx, "config", kv[0], kv[1]); err != nil {
-			return st, err
+			return err
 		}
 	}
 	if _, err := c.git(ctx, "config", "--get-regexp", `^remote\.origin\.`); err == nil {
 		if _, err := c.git(ctx, "config", "--remove-section", "remote.origin"); err != nil {
-			return st, err
+			return err
 		}
 	}
-	if _, err := c.gitRemote(ctx, "fetch", "--prune", "--no-tags", "--quiet", "origin", "+refs/heads/*:refs/heads/*"); err != nil {
-		return st, err
+	return nil
+}
+
+// fetch updates the given refspecs and returns the remote's default branch.
+// The caller holds c.mu.
+func (c *cache) fetch(ctx context.Context, refspecs ...string) (string, error) {
+	if err := c.prepare(ctx); err != nil {
+		return "", err
+	}
+	if _, err := c.gitRemote(ctx, append([]string{"fetch", "--prune", "--no-tags", "--quiet", "origin"}, refspecs...)...); err != nil {
+		return "", err
 	}
 	out, err := c.gitRemote(ctx, "ls-remote", "--symref", "origin", "HEAD")
 	if err != nil {
-		return st, err
+		return "", err
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if ref, ok := strings.CutPrefix(line, "ref: refs/heads/"); ok {
-			st.defaultBranch, _, _ = strings.Cut(ref, "\t")
+			branch, _, _ := strings.Cut(ref, "\t")
+			return branch, nil
 		}
 	}
-	out, err = c.git(ctx, "for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads/")
+	return "", nil
+}
+
+func (c *cache) sync(ctx context.Context) (remoteState, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var st remoteState
+	var err error
+	if st.defaultBranch, err = c.fetch(ctx, "+refs/heads/*:refs/heads/*"); err != nil {
+		return st, err
+	}
+	out, err := c.git(ctx, "for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads/")
 	if err != nil {
 		return st, err
 	}
@@ -229,4 +253,57 @@ func worktreeGitDir(slotDir string) (string, error) {
 		dir = filepath.Join(slotDir, dir)
 	}
 	return dir, nil
+}
+
+// syncModule fetches every branch and tag of a module repository and returns
+// its default branch.
+func (c *cache) syncModule(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fetch(ctx, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
+}
+
+// fetchCommit asks the remote for one commit no branch or tag reaches.
+func (c *cache) fetchCommit(ctx context.Context, sha string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.gitRemote(ctx, "fetch", "--no-tags", "--quiet", "origin", sha)
+	return err
+}
+
+// commit resolves rev to a commit sha, or "" when the cache lacks it.
+func (c *cache) commit(ctx context.Context, rev string) string {
+	out, err := c.git(ctx, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+const exportTmpPrefix = ".export-"
+
+// export writes the tree of sha into dst through a throwaway index, so the
+// module gets fresh files and no git metadata.
+func (c *cache) export(ctx context.Context, sha, dst string) error {
+	tmp, err := os.MkdirTemp(filepath.Dir(c.dir), exportTmpPrefix+"*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	_, err = execGitEnv(ctx, "", c.remote, nil, []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")},
+		"--git-dir="+c.dir, "--work-tree="+dst, "read-tree", "--reset", "-u", sha)
+	return err
+}
+
+// file reads path at sha from the cache; a missing path is fs.ErrNotExist.
+func (c *cache) file(ctx context.Context, sha, path string) ([]byte, error) {
+	spec := sha + ":" + path
+	if _, err := c.git(ctx, "cat-file", "-e", spec); err != nil {
+		return nil, fs.ErrNotExist
+	}
+	out, err := c.git(ctx, "cat-file", "blob", spec)
+	return []byte(out), err
 }

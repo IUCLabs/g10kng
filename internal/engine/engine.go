@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,8 @@ import (
 )
 
 const SeedEnv = "seed"
+
+const httpTimeout = 10 * time.Minute
 
 type Action string
 
@@ -46,6 +49,11 @@ type Engine struct {
 	link       func(oldname, newname string) error
 	remove     func(name string) error
 	fileSem    chan struct{}
+	modSem     chan struct{}
+	http       *http.Client
+	memo       *memo
+	runCtx     context.Context
+	modules    bool
 
 	mu     sync.Mutex
 	caches map[string]*cache
@@ -70,6 +78,10 @@ func New(cfg *config.Config, opts ...Option) *Engine {
 		link:    os.Link,
 		remove:  os.Remove,
 		fileSem: make(chan struct{}, max(cfg.G10kng.Workers, 1)),
+		modSem:  make(chan struct{}, max(cfg.G10kng.Workers, 1)),
+		http:    &http.Client{Timeout: httpTimeout},
+		memo:    newMemo(),
+		runCtx:  context.Background(),
 	}
 	for _, o := range opts {
 		o(e)
@@ -116,6 +128,7 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		return nil, err
 	}
 	defer unlock()
+	e.memo, e.runCtx = newMemo(), ctx
 
 	results := e.removeStaleTmp()
 	envs := map[string][]envRef{}
@@ -241,18 +254,35 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 		return fail(err)
 	}
 	if m := st.metas[st.current]; m != nil && m.SHA == ref.sha {
-		res.Action, res.Slot = ActionUnchanged, st.current
-		return res
-	}
-	if n := st.reusable(ref.dir, ref.sha); n > 0 {
-		res.Slot = n
-		m := st.metas[n]
-		if err := e.activate(ref, m); err != nil {
+		fresh, err := e.modulesFresh(ctx, ref, m)
+		var modErr *ModuleError
+		if errors.As(err, &modErr) {
+			e.log.Warn("module freshness check failed; keeping current slot", "env", ref.name, "slot", st.current, "module", modErr.Name, "err", modErr.Err)
+			fresh, err = true, nil
+		}
+		if err != nil {
 			return fail(err)
 		}
-		res.Action = ActionRestored
-		e.log.Info("restored", "env", ref.name, "slot", n, "sha", ref.sha)
-		return res
+		if fresh {
+			res.Action, res.Slot = ActionUnchanged, st.current
+			return res
+		}
+	}
+	if n := st.reusable(ref.dir, ref.sha); n > 0 {
+		m := st.metas[n]
+		fresh, err := e.modulesFresh(ctx, ref, m)
+		if err != nil {
+			return fail(err)
+		}
+		if fresh {
+			res.Slot = n
+			if err := e.activate(ref, m); err != nil {
+				return fail(err)
+			}
+			res.Action = ActionRestored
+			e.log.Info("restored", "env", ref.name, "slot", n, "sha", ref.sha)
+			return res
+		}
 	}
 	n, err := nextSlot(ref.dir)
 	if err != nil {
@@ -270,7 +300,7 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 	if err := syncFS(b.Dir); err != nil {
 		return fail(fmt.Errorf("sync slot: %w", err))
 	}
-	m := &Metadata{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, CreatedAt: e.now()}
+	m := &Metadata{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, CreatedAt: e.now(), Modules: b.Modules}
 	if err := e.activate(ref, m); err != nil {
 		return fail(err)
 	}
@@ -445,7 +475,7 @@ func (e *Engine) ownedByFetched(dir string, failedSources map[string]bool) bool 
 const tmpLinkSuffix = ".g10kng-tmp"
 
 // removeStaleTmp deletes temporary links a crash left between creating them
-// and renaming them over the real link.
+// and renaming them over the real link, and module export dirs it orphaned.
 func (e *Engine) removeStaleTmp() []Result {
 	dirs := e.basedirs()
 	for _, src := range e.cfg.Sources {
@@ -472,6 +502,21 @@ func (e *Engine) removeStaleTmp() []Result {
 			}
 			e.log.Info("removed stale temporary link", "path", filepath.Join(dir, name))
 		}
+	}
+	entries, err := os.ReadDir(e.cfg.CacheDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), exportTmpPrefix) {
+			continue
+		}
+		p := filepath.Join(e.cfg.CacheDir, ent.Name())
+		if err := os.RemoveAll(p); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		e.log.Info("removed stale export dir", "path", p)
 	}
 	if len(errs) == 0 {
 		return nil

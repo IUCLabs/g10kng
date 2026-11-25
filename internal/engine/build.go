@@ -25,6 +25,8 @@ type Build struct {
 	Slot    int
 	Dir     string
 	SeedDir string
+	// Modules is the slot's Puppetfile resolution, recorded in its metadata.
+	Modules []ModuleRecord
 }
 
 // BuildStep runs inside a slot whose files may be hardlinks shared with the

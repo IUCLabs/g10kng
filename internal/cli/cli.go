@@ -31,7 +31,7 @@ func NewRootCmd(version string) *cobra.Command {
 			return nil, err
 		}
 		log := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
-		return engine.New(cfg, engine.WithLogger(log)), nil
+		return engine.New(cfg, engine.WithLogger(log), engine.WithModules()), nil
 	}
 
 	deploy := &cobra.Command{
