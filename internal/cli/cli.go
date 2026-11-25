@@ -8,11 +8,17 @@ import (
 
 	"github.com/IUCLabs/g10kng/internal/config"
 	"github.com/IUCLabs/g10kng/internal/engine"
+	"github.com/IUCLabs/g10kng/internal/logging"
 	"github.com/spf13/cobra"
 )
 
 func NewRootCmd(version string) *cobra.Command {
-	var configPath string
+	var (
+		configPath string
+		logFormat  string
+		verbose    bool
+		quiet      bool
+	)
 	root := &cobra.Command{
 		Use:           "g10kng",
 		Short:         "Atomic slot-based r10k replacement for Puppet environments",
@@ -20,23 +26,32 @@ func NewRootCmd(version string) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.PersistentFlags().StringVar(&configPath, "config", config.DefaultPath, "path to r10k.yaml")
+	pf := root.PersistentFlags()
+	pf.StringVar(&configPath, "config", config.DefaultPath, "path to r10k.yaml")
+	pf.StringVar(&logFormat, "log-format", string(logging.Text), "log format on stderr: text or json")
+	pf.BoolVarP(&verbose, "verbose", "v", false, "log debug detail")
+	pf.BoolVarP(&quiet, "quiet", "q", false, "log only warnings and errors and print no results table")
+	root.MarkFlagsMutuallyExclusive("verbose", "quiet")
 
 	newEngine := func(cmd *cobra.Command, opts ...engine.Option) (*engine.Engine, error) {
+		format, err := logging.ParseFormat(logFormat)
+		if err != nil {
+			return nil, err
+		}
 		cfg, err := config.Load(configPath)
 		if err != nil {
 			return nil, err
 		}
-		log := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
+		level := slog.LevelInfo
+		switch {
+		case verbose:
+			level = slog.LevelDebug
+		case quiet:
+			level = slog.LevelWarn
+		}
+		log := logging.New(cmd.ErrOrStderr(), format, level)
 		opts = append([]engine.Option{engine.WithLogger(log), engine.WithPreHooks(), engine.WithModules(), engine.WithPostHooks()}, opts...)
 		return engine.New(cfg, opts...), nil
-	}
-	printResults := func(cmd *cobra.Command, results []engine.Result) {
-		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-		for _, r := range results {
-			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Env, r.Action, slotString(r.Slot), shortSHA(r.SHA))
-		}
-		_ = w.Flush()
 	}
 
 	var noGC bool
@@ -55,7 +70,14 @@ func NewRootCmd(version string) *cobra.Command {
 				return err
 			}
 			results, err := e.Deploy(cmd.Context(), args)
-			printResults(cmd, results)
+			if !quiet && len(results) > 0 {
+				w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+				_, _ = fmt.Fprintln(w, "ENV\tACTION\tSLOT\tSHA")
+				for _, r := range results {
+					_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Env, r.Action, slotString(r.Slot), shortSHA(r.SHA))
+				}
+				_ = w.Flush()
+			}
 			return err
 		},
 	}
@@ -97,7 +119,14 @@ func NewRootCmd(version string) *cobra.Command {
 				return err
 			}
 			results, err := e.GC(cmd.Context())
-			printResults(cmd, results)
+			if !quiet && len(results) > 0 {
+				w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+				_, _ = fmt.Fprintln(w, "TYPE\tNAME\tSLOT\tSHA")
+				for _, r := range results {
+					_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Kind, r.Env, slotString(r.Slot), shortSHA(r.SHA))
+				}
+				_ = w.Flush()
+			}
 			return err
 		},
 	}
@@ -114,11 +143,8 @@ func slotString(n int) string {
 }
 
 func shortSHA(sha string) string {
-	if len(sha) > 12 {
-		return sha[:12]
-	}
 	if sha == "" {
 		return "-"
 	}
-	return sha
+	return engine.ShortSHA(sha)
 }

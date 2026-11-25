@@ -32,19 +32,34 @@ const (
 	ActionFailed    Action = "failed"
 )
 
+// Result kinds; deploy results leave Kind empty.
+const (
+	KindSlot   = "slot"
+	KindModule = "module"
+)
+
 type Result struct {
 	Env    string
 	Action Action
 	Slot   int
 	SHA    string
 	Err    error
+	// Kind is set on gc results; a module result's Env is its store key.
+	Kind string
 }
+
+// ShortSHA is the sha form used in logs and tables.
+func ShortSHA(sha string) string { return sha[:min(len(sha), 12)] }
+
+// slowHook is how long a successful hook may run before it is logged at info.
+const slowHook = 30 * time.Second
 
 type Engine struct {
 	cfg        *config.Config
 	log        *slog.Logger
 	steps      []BuildStep
 	now        func() time.Time
+	elapsed    func(start time.Time) time.Duration
 	beforeSwap func(env string, slot int) error
 	link       func(oldname, newname string) error
 	symlink    func(oldname, newname string) error
@@ -82,6 +97,7 @@ func New(cfg *config.Config, opts ...Option) *Engine {
 		cfg:       cfg,
 		log:       slog.New(slog.DiscardHandler),
 		now:       func() time.Time { return time.Now().UTC() },
+		elapsed:   func(start time.Time) time.Duration { return time.Since(start).Round(time.Millisecond) },
 		caches:    map[string]*cache{},
 		link:      os.Link,
 		symlink:   os.Symlink,
@@ -141,13 +157,17 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 	}
 	defer unlock()
 	e.memo, e.runCtx = newMemo(), ctx
+	start := time.Now()
 
 	results := e.removeStaleTmp()
 	envs := map[string][]envRef{}
-	seeds := map[string]string{}
+	var seedRefs []envRef
+	var sourceNames []string
 	failedSources := map[string]bool{}
 	for _, src := range e.cfg.Sources {
+		sourceNames = append(sourceNames, src.Name)
 		c := e.cacheFor(src.Remote)
+		fetchStart := time.Now()
 		st, err := c.sync(ctx)
 		switch {
 		case err != nil:
@@ -158,9 +178,11 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		}
 		if err != nil {
 			failedSources[src.Name] = true
+			e.log.Error("source failed", "source", src.Name, "err", err)
 			results = append(results, Result{Env: e.seedRef(src).name, Action: ActionFailed, Err: fmt.Errorf("source %s: %w", src.Name, err)})
 			continue
 		}
+		e.log.Debug("fetched source", "source", src.Name, "branches", len(st.branches), "took", e.elapsed(fetchStart))
 		for branch, sha := range st.branches {
 			name := src.EnvName(branch)
 			envs[name] = append(envs[name], envRef{
@@ -170,20 +192,13 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		}
 		seed := e.seedRef(src)
 		seed.branch, seed.sha, seed.cache = st.defaultBranch, st.branches[st.defaultBranch], c
-		cur, _, _ := readCurrent(seed.link, seed.dir)
-		prev := ""
-		if cur > 0 {
-			prev = slotDir(seed.dir, cur)
-		}
-		results = append(results, e.deployEnv(ctx, seed, prev))
-		if cur, _, err := readCurrent(seed.link, seed.dir); err == nil && cur > 0 {
-			seeds[src.Name] = slotDir(seed.dir, cur)
-		}
+		seedRefs = append(seedRefs, seed)
 	}
 
 	selected := map[string]bool{}
 	for _, name := range only {
 		if _, ok := envs[name]; !ok {
+			e.log.Error("deploy failed", "env", name, "err", "no such environment on any source")
 			results = append(results, Result{Env: name, Action: ActionFailed, Err: errors.New("no such environment on any source")})
 			continue
 		}
@@ -195,20 +210,41 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		if len(only) > 0 && !selected[name] {
 			continue
 		}
+		var err error
 		switch {
 		case name == SeedEnv:
-			results = append(results, Result{Env: name, Action: ActionFailed, Err: errors.New("environment name is reserved")})
+			err = errors.New("environment name is reserved")
 		case len(refs) > 1:
 			var from []string
 			for _, r := range refs {
 				from = append(from, r.source+":"+r.branch)
 			}
 			sort.Strings(from)
-			results = append(results, Result{Env: name, Action: ActionFailed, Err: fmt.Errorf("branches collide: %s", strings.Join(from, ", "))})
+			err = fmt.Errorf("branches collide: %s", strings.Join(from, ", "))
 		default:
 			queue = append(queue, refs[0])
+			continue
+		}
+		e.log.Error("deploy failed", "env", name, "err", err)
+		results = append(results, Result{Env: name, Action: ActionFailed, Err: err})
+	}
+	sort.Slice(queue, func(i, j int) bool { return queue[i].name < queue[j].name })
+	e.log.Info("deploy started", "sources", strings.Join(sourceNames, ","), "envs", len(queue), "workers", e.cfg.G10kng.Workers,
+		"module_mode", e.cfg.G10kng.ModuleMode, "seed_mode", e.cfg.G10kng.SeedMode)
+
+	seeds := map[string]string{}
+	for _, seed := range seedRefs {
+		cur, _, _ := readCurrent(seed.link, seed.dir)
+		prev := ""
+		if cur > 0 {
+			prev = slotDir(seed.dir, cur)
+		}
+		results = append(results, e.deployEnv(ctx, seed, prev))
+		if cur, _, err := readCurrent(seed.link, seed.dir); err == nil && cur > 0 {
+			seeds[seed.source] = slotDir(seed.dir, cur)
 		}
 	}
+
 	deployed := e.deployAll(ctx, queue, seeds)
 	results = append(results, deployed...)
 	var flush []string
@@ -227,20 +263,72 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		}
 	}
 	e.flushAll(ctx, flush)
+	collected := 0
 	if !e.noGC {
-		if _, err := e.gc(ctx); err != nil {
+		res, err := e.gc(ctx)
+		collected = len(res)
+		if err != nil {
 			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 		}
 	}
 
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Env < results[j].Env })
-	var errs []error
+	counts := map[Action]int{}
 	for _, r := range results {
-		if r.Err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", r.Env, r.Err))
+		if !isSeed(r.Env) || r.Action == ActionFailed {
+			counts[r.Action]++
 		}
 	}
-	return results, errors.Join(errs...)
+	e.log.Info("deploy finished", "deployed", counts[ActionDeployed], "restored", counts[ActionRestored], "unchanged", counts[ActionUnchanged],
+		"failed", counts[ActionFailed], "removed", counts[ActionRemoved], "collected", collected, "took", e.elapsed(start))
+	return results, runError(results)
+}
+
+func isSeed(env string) bool { return strings.HasPrefix(env, SeedEnv+"/") }
+
+// RunError summarises a run's failures; each one was logged where it happened.
+type RunError struct {
+	msg  string
+	errs []error
+}
+
+func (e *RunError) Error() string   { return e.msg }
+func (e *RunError) Unwrap() []error { return e.errs }
+
+const maxFailedNames = 10
+
+func runError(results []Result) error {
+	var errs []error
+	var failed, other []string
+	total := 0
+	for _, r := range results {
+		envResult := r.Env != "*" && !isSeed(r.Env)
+		if envResult {
+			total++
+		}
+		if r.Err == nil {
+			continue
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", r.Env, r.Err))
+		if envResult {
+			failed = append(failed, r.Env)
+		} else {
+			other = append(other, fmt.Sprintf("%s: %v", r.Env, r.Err))
+		}
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	var parts []string
+	if len(failed) > 0 {
+		names := strings.Join(failed[:min(len(failed), maxFailedNames)], ", ")
+		if len(failed) > maxFailedNames {
+			names += fmt.Sprintf(" and %d more", len(failed)-maxFailedNames)
+		}
+		parts = append(parts, fmt.Sprintf("%d of %d environments failed: %s", len(failed), total, names))
+	}
+	parts = append(parts, other...)
+	return &RunError{msg: strings.Join(parts, "; "), errs: errs}
 }
 
 func (e *Engine) deployAll(ctx context.Context, queue []envRef, seeds map[string]string) []Result {
@@ -266,18 +354,19 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 	res := Result{Env: ref.name, SHA: ref.sha}
 	fail := func(err error) Result {
 		res.Action, res.Err = ActionFailed, err
-		e.log.Error("deploy failed", "env", ref.name, "slot", res.Slot, "err", err)
+		e.log.Error("deploy failed", "env", ref.name, "slot", res.Slot, "sha", ShortSHA(ref.sha), "err", err)
 		return res
 	}
 	if err := os.MkdirAll(ref.dir, 0o755); err != nil {
 		return fail(err)
 	}
-	st, err := e.reconcile(ref)
+	st, err := e.reconcile(ref, true)
 	if err != nil {
 		return fail(err)
 	}
-	if m := st.metas[st.current]; m != nil && m.SHA == ref.sha {
-		fresh, err := e.modulesFresh(ctx, ref, m)
+	prev := st.metas[st.current]
+	if prev != nil && prev.SHA == ref.sha {
+		fresh, err := e.modulesFresh(ctx, ref, prev)
 		var modErr *ModuleError
 		if errors.As(err, &modErr) {
 			e.log.Warn("module freshness check failed; keeping current slot", "env", ref.name, "slot", st.current, "module", modErr.Name, "err", modErr.Err)
@@ -288,9 +377,11 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 		}
 		if fresh {
 			res.Action, res.Slot = ActionUnchanged, st.current
+			e.log.Debug("unchanged", "env", ref.name, "slot", st.current, "sha", ShortSHA(ref.sha))
 			return res
 		}
 	}
+	start := time.Now()
 	if n := st.reusable(ref.dir, ref.sha); n > 0 {
 		m := st.metas[n]
 		fresh, err := e.modulesFresh(ctx, ref, m)
@@ -303,7 +394,7 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 				return fail(err)
 			}
 			res.Action = ActionRestored
-			e.log.Info("restored", "env", ref.name, "slot", n, "sha", ref.sha)
+			e.logSwap("restored", ref, n, st.current, prev, m.Modules, start)
 			return res
 		}
 	}
@@ -315,8 +406,8 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 	if err := writeLastSlot(ref.dir, n); err != nil {
 		return fail(err)
 	}
+	e.log.Debug("building slot", "env", ref.name, "slot", n, "branch", ref.branch, "sha", ref.sha)
 	b := &Build{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, Dir: slotDir(ref.dir, n), SeedDir: seedDir, Seed: ref.seed}
-	start := time.Now()
 	if err := e.build(ctx, ref.cache, b); err != nil {
 		return fail(err)
 	}
@@ -328,14 +419,74 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 		return fail(err)
 	}
 	res.Action = ActionDeployed
-	e.log.Info("deployed", "env", ref.name, "slot", n, "sha", ref.sha, "seeded", seedDir != "", "took", time.Since(start).Round(time.Millisecond))
+	e.logSwap("deployed", ref, n, st.current, prev, b.Modules, start)
 	return res
+}
+
+// logSwap logs a slot swapped in; the previous slot, now retired, is named
+// as prev rather than logged on its own.
+func (e *Engine) logSwap(msg string, ref envRef, slot, prevSlot int, prev *Metadata, modules []ModuleRecord, start time.Time) {
+	attrs := []any{"env", ref.name, "slot", slot}
+	if ref.seed {
+		msg, attrs = "seed updated", []any{"source", ref.source, "slot", slot}
+	}
+	if prevSlot > 0 {
+		attrs = append(attrs, "prev", prevSlot)
+	}
+	attrs = append(attrs, "sha", ShortSHA(ref.sha), "took", e.elapsed(start))
+	if e.modules {
+		var old []ModuleRecord
+		if prev != nil {
+			old = prev.Modules
+		}
+		n, list := moduleChanges(old, modules)
+		attrs = append(attrs, "modules_changed", n)
+		if n > 0 {
+			attrs = append(attrs, "modules", list)
+		}
+	}
+	e.log.Info(msg, attrs...)
+}
+
+const maxChangedModules = 5
+
+// moduleChanges counts modules added, changed or removed between two slots
+// and lists them as name@version (or short sha), removed ones as -name.
+func moduleChanges(prev, cur []ModuleRecord) (int, string) {
+	old := make(map[string]ModuleRecord, len(prev))
+	for _, r := range prev {
+		old[r.Path] = r
+	}
+	var changed []string
+	for _, r := range cur {
+		if o, ok := old[r.Path]; ok && o == r {
+			delete(old, r.Path)
+			continue
+		}
+		delete(old, r.Path)
+		v := r.Version
+		if r.Type == ModuleGit {
+			v = ShortSHA(r.SHA)
+		}
+		changed = append(changed, r.Name+"@"+v)
+	}
+	var removed []string
+	for _, r := range old {
+		removed = append(removed, "-"+r.Name)
+	}
+	sort.Strings(removed)
+	changed = append(changed, removed...)
+	list := strings.Join(changed[:min(len(changed), maxChangedModules)], ",")
+	if len(changed) > maxChangedModules {
+		list += fmt.Sprintf(",+%d more", len(changed)-maxChangedModules)
+	}
+	return len(changed), list
 }
 
 // activate records m as current and swaps the link to it. Reconciling before
 // and after keeps metadata consistent with whichever link a crash leaves.
 func (e *Engine) activate(ref envRef, m *Metadata) error {
-	if _, err := e.reconcile(ref); err != nil {
+	if _, err := e.reconcile(ref, true); err != nil {
 		return err
 	}
 	m.State, m.RetiredAt = StateCurrent, nil
@@ -350,7 +501,7 @@ func (e *Engine) activate(ref envRef, m *Metadata) error {
 	if err := swapLink(ref.link, slotDir(ref.dir, m.Slot)); err != nil {
 		return err
 	}
-	_, err := e.reconcile(ref)
+	_, err := e.reconcile(ref, false)
 	return err
 }
 
@@ -376,8 +527,9 @@ func (s envState) reusable(dir, sha string) int {
 }
 
 // reconcile rewrites slot metadata to agree with the link, which is the only
-// source of truth for which slot is current.
-func (e *Engine) reconcile(ref envRef) (envState, error) {
+// source of truth for which slot is current. Callers retiring a slot they
+// report themselves pass logDrift false.
+func (e *Engine) reconcile(ref envRef, logDrift bool) (envState, error) {
 	var st envState
 	var err error
 	st.current, st.target, err = readCurrent(ref.link, ref.dir)
@@ -398,7 +550,9 @@ func (e *Engine) reconcile(ref envRef) (envState, error) {
 		default:
 			continue
 		}
-		e.log.Info("reconciled metadata", "env", ref.name, "slot", n, "state", m.State)
+		if logDrift {
+			e.log.Info("reconciled metadata", "env", ref.name, "slot", n, "state", m.State)
+		}
 		if err := writeMeta(ref.dir, m); err != nil {
 			return st, err
 		}
@@ -469,7 +623,7 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 		}
 		var st envState
 		if len(envErrs) == 0 {
-			st, err = e.reconcile(envRef{name: name, dir: dir})
+			st, err = e.reconcile(envRef{name: name, dir: dir}, false)
 			if err != nil {
 				envErrs = append(envErrs, err)
 			}
@@ -478,7 +632,7 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 		case len(envErrs) > 0:
 			results = append(results, Result{Env: name, Action: ActionFailed, Err: errors.Join(envErrs...)})
 		case len(ls) > 0 || st.retired > 0:
-			e.log.Info("removed", "env", name)
+			e.log.Info("removed", "env", name, "retired", st.retired)
 			results = append(results, Result{Env: name, Action: ActionRemoved})
 		}
 	}
@@ -565,4 +719,12 @@ func (e *Engine) basedirs() []string {
 		}
 	}
 	return out
+}
+
+// errAttr is an err attr, or nothing when err is nil.
+func errAttr(err error) slog.Attr {
+	if err == nil {
+		return slog.Attr{}
+	}
+	return slog.Any("err", err)
 }

@@ -335,7 +335,7 @@ func TestGCStoreKeepsReferencedAndRemovesExpired(t *testing.T) {
 	}
 	collected := false
 	for _, r := range res {
-		if r.Env == storeDirName+"/"+strings.TrimPrefix(oldEntry, f.storeDir()+"/") && r.Action == ActionCollected {
+		if r.Kind == KindModule && r.Env == strings.TrimPrefix(oldEntry, f.storeDir()+"/") && r.Action == ActionCollected {
 			collected = true
 		}
 	}

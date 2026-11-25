@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
+	"github.com/IUCLabs/g10kng/internal/logging"
 )
 
 const hooksTmpDir = ".hooks"
@@ -63,11 +65,16 @@ func (e *Engine) hookStep(kind string) BuildStep {
 		for _, h := range hooks {
 			start := time.Now()
 			out, err := runHook(ctx, h, b.Dir, vars)
+			took := e.elapsed(start)
 			if err != nil {
-				e.log.Error("hook failed", "env", b.Env, "slot", b.Slot, "hook", h.Name, "err", err, "output", out)
+				e.log.Error("hook failed", "env", b.Env, "slot", b.Slot, "hook", h.Name, "took", took, "err", err, logging.OutputKey, out)
 				return fmt.Errorf("%s hook %s: %w", kind, h.Name, err)
 			}
-			e.log.Info("hook ran", "env", b.Env, "slot", b.Slot, "hook", h.Name, "took", time.Since(start).Round(time.Millisecond))
+			level := slog.LevelDebug
+			if took > slowHook {
+				level = slog.LevelInfo
+			}
+			e.log.Log(ctx, level, "hook ran", "env", b.Env, "slot", b.Slot, "hook", h.Name, "took", took)
 		}
 		return nil
 	}

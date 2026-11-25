@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
+	"github.com/IUCLabs/g10kng/internal/logging"
 )
 
 func hook(name string, timeout time.Duration, argv ...string) config.Hook {
@@ -237,7 +238,7 @@ func TestFailingHookLogsOutputAndFailsSlot(t *testing.T) {
 	f := newFixture(t, r)
 	f.cfg.G10kng.PreHooks = []config.Hook{shHook("lint", `echo out-line; echo err-line >&2; exit 3`)}
 	var logs bytes.Buffer
-	e := f.engine(WithPreHooks(), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+	e := f.engine(WithPreHooks(), WithLogger(logging.New(&logs, logging.Text, slog.LevelInfo)))
 	res := f.deploy(e)
 	if got := res["main"]; got.Action != ActionFailed || !strings.Contains(got.Err.Error(), "pre hook lint: exit status 3") {
 		t.Fatalf("result = %+v", got)
@@ -245,7 +246,7 @@ func TestFailingHookLogsOutputAndFailsSlot(t *testing.T) {
 	if res[SeedEnv+"/control"].Action != ActionDeployed {
 		t.Errorf("seed = %+v", res[SeedEnv+"/control"])
 	}
-	if !strings.Contains(logs.String(), `output="out-line\nerr-line\n"`) {
+	if !strings.Contains(logs.String(), "\n  | out-line\n  | err-line\n") {
 		t.Errorf("hook output not logged:\n%s", logs.String())
 	}
 	if exists(f.link("main")) {
