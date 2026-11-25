@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -582,4 +583,48 @@ func TestEachModuleReturnsOnParentCancel(t *testing.T) {
 	if n := len(e.modSem); n != 0 {
 		t.Errorf("%d semaphore slots leaked", n)
 	}
+}
+
+func TestModuleEntriesCreatedInPathOrder(t *testing.T) {
+	forModes(t, func(t *testing.T, mode string) {
+		names := []string{"zeta", "mu", "kappa", "eta", "delta", "alpha"}
+		pf := "moduledir 'external_modules'\n"
+		for _, n := range names {
+			pf += "mod 'acme-" + n + "', '1.0.0'\n"
+		}
+		f, srv := moduleFixture(t, mode, pf)
+		for _, n := range names {
+			publish(t, srv, "acme-"+n, "1.0.0")
+		}
+		f.cfg.G10kng.Workers = 4
+		e := f.engine(WithModules())
+		var mu sync.Mutex
+		var created []string
+		record := func(dst string) {
+			mu.Lock()
+			created = append(created, dst)
+			mu.Unlock()
+		}
+		e.symlink = func(oldname, newname string) error { record(newname); return os.Symlink(oldname, newname) }
+		e.rename = func(oldpath, newpath string) error { record(newpath); return os.Rename(oldpath, newpath) }
+		f.mustDeploy(e)
+
+		sorted := slices.Clone(names)
+		slices.Sort(sorted)
+		slots := []string{slotDir(f.seedDir(), 1)}
+		if mode == config.ModuleModeStore {
+			slots = append(slots, f.slot("main", 1))
+		}
+		for _, slot := range slots {
+			var got []string
+			for _, p := range created {
+				if rel, ok := strings.CutPrefix(p, slot+"/external_modules/"); ok {
+					got = append(got, rel)
+				}
+			}
+			if !slices.Equal(got, sorted) {
+				t.Errorf("%s module entries created in order %v, want %v", slot, got, sorted)
+			}
+		}
+	})
 }

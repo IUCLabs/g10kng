@@ -60,6 +60,8 @@ func (e *ModuleError) Error() string {
 
 func (e *ModuleError) Unwrap() error { return e.Err }
 
+const moduleTmpPrefix = ".g10kng-module-"
+
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // memo runs each keyed call once per deploy and shares its result, so a
@@ -142,27 +144,16 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 	}
 	var todo []int
 	for i, r := range recs {
-		if r.Store != "" {
-			if !e.linkedTo(b.Dir, r) {
-				todo = append(todo, i)
-			}
-			continue
-		}
-		if old, ok := seed[r.Path]; ok && old == r {
-			if fi, err := os.Lstat(filepath.Join(b.Dir, r.Path)); err == nil && fi.IsDir() {
-				continue
+		if r.Store == "" {
+			if old, ok := seed[r.Path]; ok && old == r {
+				if fi, err := os.Lstat(filepath.Join(b.Dir, r.Path)); err == nil && fi.IsDir() {
+					continue
+				}
 			}
 		}
 		todo = append(todo, i)
 	}
-	err = e.eachModule(ctx, todo, func(ctx context.Context, i int) error {
-		m := pf.Modules[i]
-		if err := e.materialise(ctx, b.Dir, m, recs[i]); err != nil {
-			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
-		}
-		return nil
-	})
-	if err != nil {
+	if err := e.placeModules(ctx, b.Dir, pf, recs, todo); err != nil {
 		return err
 	}
 	b.Modules = recs
@@ -439,14 +430,82 @@ func (e *Engine) resolveForge(ctx context.Context, m puppetfile.Module, dir stri
 	return rec, nil
 }
 
-func (e *Engine) materialise(ctx context.Context, slot string, m puppetfile.Module, rec ModuleRecord) error {
-	if rec.Store != "" {
-		return e.linkModule(slot, m, rec)
+// placeModules builds the todo modules in parallel, then creates their slot
+// entries one by one in path order: Puppet walks module dirs unsorted, so
+// entry order decides which module wins a file shared through a merged mount.
+// Store links are all recreated so the order does not depend on the seed.
+func (e *Engine) placeModules(ctx context.Context, slot string, pf *puppetfile.Puppetfile, recs []ModuleRecord, todo []int) error {
+	built := make([]string, len(recs))
+	var tmps []string
+	var mu sync.Mutex
+	defer func() {
+		for _, t := range tmps {
+			_ = removeReadOnly(t)
+		}
+	}()
+	err := e.eachModule(ctx, todo, func(ctx context.Context, i int) error {
+		m, rec := pf.Modules[i], recs[i]
+		var src string
+		var err error
+		if rec.Store != "" {
+			src, err = e.ensureEntry(m, rec)
+		} else {
+			src, err = e.fillTemp(ctx, slot, m, rec, func(t string) {
+				mu.Lock()
+				tmps = append(tmps, t)
+				mu.Unlock()
+			})
+		}
+		if err != nil {
+			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+		}
+		built[i] = src
+		return nil
+	})
+	if err != nil {
+		return err
 	}
+	order := slices.Clone(todo)
+	slices.SortFunc(order, func(a, b int) int { return strings.Compare(recs[a].Path, recs[b].Path) })
+	for _, i := range order {
+		m := pf.Modules[i]
+		if err := e.placeModule(slot, recs[i], built[i]); err != nil {
+			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+		}
+	}
+	return nil
+}
+
+// fillTemp fills the module into a temp dir inside the slot, so placing it
+// is a rename. track receives the temp dir to remove afterwards.
+func (e *Engine) fillTemp(ctx context.Context, slot string, m puppetfile.Module, rec ModuleRecord, track func(string)) (string, error) {
+	tmp, err := os.MkdirTemp(slot, moduleTmpPrefix)
+	if err != nil {
+		return "", err
+	}
+	track(tmp)
+	dst := filepath.Join(tmp, "m")
+	return dst, e.fillModule(ctx, m, rec, dst)
+}
+
+// placeModule replaces the slot's module path with a link to the store entry
+// or the filled temp dir src.
+func (e *Engine) placeModule(slot string, rec ModuleRecord, src string) error {
 	if err := removeModuleDir(slot, rec.Path); err != nil {
 		return err
 	}
-	return e.fillModule(ctx, m, rec, filepath.Join(slot, filepath.FromSlash(rec.Path)))
+	dst := filepath.Join(slot, filepath.FromSlash(rec.Path))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if rec.Store == "" {
+		return e.rename(src, dst)
+	}
+	target, err := filepath.Rel(filepath.Dir(dst), src)
+	if err != nil {
+		return err
+	}
+	return e.symlink(target, dst)
 }
 
 // removeModuleDir unlinks a module tree from the slot. Files may be hardlinks

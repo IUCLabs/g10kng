@@ -159,39 +159,6 @@ func removeReadOnly(root string) error {
 	return os.RemoveAll(root)
 }
 
-// linkModule points the slot's module path at its store entry with a
-// relative symlink, so the layout survives mounting data_dir elsewhere.
-func (e *Engine) linkModule(slot string, m puppetfile.Module, rec ModuleRecord) error {
-	entry, err := e.ensureEntry(m, rec)
-	if err != nil {
-		return err
-	}
-	if err := removeModuleDir(slot, rec.Path); err != nil {
-		return err
-	}
-	dst := filepath.Join(slot, filepath.FromSlash(rec.Path))
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	target, err := filepath.Rel(filepath.Dir(dst), entry)
-	if err != nil {
-		return err
-	}
-	return os.Symlink(target, dst)
-}
-
-// linkedTo reports whether the slot's module path already links to rec's
-// store entry.
-func (e *Engine) linkedTo(slot string, rec ModuleRecord) bool {
-	dst := filepath.Join(slot, filepath.FromSlash(rec.Path))
-	target, err := os.Readlink(dst)
-	if err != nil {
-		return false
-	}
-	want, err := filepath.Rel(filepath.Dir(dst), e.storeEntry(rec.Store))
-	return err == nil && target == want
-}
-
 // cleanStoreLeftovers removes temp entries an interrupted build left and
 // finishes removals an interrupted gc started. The caller holds the lock.
 func (e *Engine) cleanStoreLeftovers() error {

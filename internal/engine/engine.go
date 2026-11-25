@@ -47,6 +47,8 @@ type Engine struct {
 	now        func() time.Time
 	beforeSwap func(env string, slot int) error
 	link       func(oldname, newname string) error
+	symlink    func(oldname, newname string) error
+	rename     func(oldpath, newpath string) error
 	remove     func(name string) error
 	removeAll  func(path string) error
 	fileSem    chan struct{}
@@ -82,6 +84,8 @@ func New(cfg *config.Config, opts ...Option) *Engine {
 		now:       func() time.Time { return time.Now().UTC() },
 		caches:    map[string]*cache{},
 		link:      os.Link,
+		symlink:   os.Symlink,
+		rename:    os.Rename,
 		remove:    os.Remove,
 		removeAll: os.RemoveAll,
 		fileSem:   make(chan struct{}, max(cfg.G10kng.Workers, 1)),
