@@ -178,7 +178,7 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		}
 		if err != nil {
 			failedSources[src.Name] = true
-			e.log.Error("source failed", "source", src.Name, "err", err)
+			e.log.Error("source failed", "env", e.seedRef(src).name, "source", src.Name, "err", err)
 			results = append(results, Result{Env: e.seedRef(src).name, Action: ActionFailed, Err: fmt.Errorf("source %s: %w", src.Name, err)})
 			continue
 		}
@@ -259,6 +259,7 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		results = append(results, removed...)
 		flush = append(flush, unlinked...)
 		if err != nil {
+			e.log.Error("removal failed", "env", "*", "err", err)
 			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 		}
 	}
@@ -268,6 +269,7 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 		res, err := e.gc(ctx)
 		collected = len(res)
 		if err != nil {
+			e.log.Error("gc failed", "env", "*", "err", err)
 			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 		}
 	}
@@ -630,7 +632,9 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 		}
 		switch {
 		case len(envErrs) > 0:
-			results = append(results, Result{Env: name, Action: ActionFailed, Err: errors.Join(envErrs...)})
+			err := errors.Join(envErrs...)
+			e.log.Error("removal failed", "env", name, "err", err)
+			results = append(results, Result{Env: name, Action: ActionFailed, Err: err})
 		case len(ls) > 0 || st.retired > 0:
 			e.log.Info("removed", "env", name, "retired", st.retired)
 			results = append(results, Result{Env: name, Action: ActionRemoved})
@@ -706,7 +710,9 @@ func (e *Engine) removeStaleTmp() []Result {
 	if len(errs) == 0 {
 		return nil
 	}
-	return []Result{{Env: "*", Action: ActionFailed, Err: errors.Join(errs...)}}
+	err = errors.Join(errs...)
+	e.log.Error("stale cleanup failed", "env", "*", "err", err)
+	return []Result{{Env: "*", Action: ActionFailed, Err: err}}
 }
 
 func (e *Engine) basedirs() []string {

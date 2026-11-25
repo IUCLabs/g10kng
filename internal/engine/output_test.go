@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -223,3 +226,80 @@ type errorString string
 func (e errorString) Error() string { return string(e) }
 
 func errorsIs(err, target error) bool { return errors.Is(err, target) }
+
+// assertFailuresLogged checks every failed result has an ERROR record for its env.
+func assertFailuresLogged(t *testing.T, results []Result, buf *bytes.Buffer) {
+	t.Helper()
+	logged := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("not JSON: %q", line)
+		}
+		if env, ok := rec["env"].(string); ok && rec["level"] == "ERROR" && rec["err"] != nil {
+			logged[env] = true
+		}
+	}
+	buf.Reset()
+	for _, r := range results {
+		if r.Err != nil && !logged[r.Env] {
+			t.Errorf("failure of %s not logged: %v", r.Env, r.Err)
+		}
+	}
+}
+
+func TestEveryFailureLogged(t *testing.T) {
+	f := outputFixture(t)
+	raw := "sources:\n  control:\n    remote: " + f.remote.dir + "\n    basedir: " + f.basedir +
+		"\n  other:\n    remote: " + filepath.Join(t.TempDir(), "missing") + "\n    basedir: " + f.basedir + "\n    prefix: true\n" +
+		"g10kng:\n  data_dir: " + f.dataDir + "\n  workers: 4\n"
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.G10kng.PostHooks = f.cfg.G10kng.PostHooks
+	f.cfg = cfg
+	if err := os.MkdirAll(filepath.Dir(f.seedDir()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.seedDir(), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	e := f.outputEngine(logging.New(&buf, logging.JSON, slog.LevelInfo))
+
+	results, _ := e.Deploy(context.Background(), nil)
+	failed := map[string]bool{}
+	for _, r := range results {
+		if r.Err != nil {
+			failed[r.Env] = true
+		}
+	}
+	for _, env := range []string{"*", "seed/control", "seed/other", "broken"} {
+		if !failed[env] {
+			t.Errorf("%s did not fail: %+v", env, results)
+		}
+	}
+	assertFailuresLogged(t, results, &buf)
+
+	if err := os.Remove(f.seedDir()); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, f.remote.dir, "branch", "-D", "benvin/foo-bar")
+	e.remove = func(string) error { return syscall.EACCES }
+	results, _ = e.Deploy(context.Background(), nil)
+	var removal bool
+	for _, r := range results {
+		removal = removal || (r.Env == "benvin_foo_bar" && errors.Is(r.Err, syscall.EACCES))
+	}
+	if !removal {
+		t.Errorf("removal did not fail: %+v", results)
+	}
+	assertFailuresLogged(t, results, &buf)
+
+	results, _ = e.Deploy(context.Background(), []string{"nope"})
+	if len(results) == 0 {
+		t.Fatal("no results")
+	}
+	assertFailuresLogged(t, results, &buf)
+}
