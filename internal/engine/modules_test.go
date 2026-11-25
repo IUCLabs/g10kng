@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -627,4 +628,101 @@ func TestModuleEntriesCreatedInPathOrder(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSeededSlotRecreatesModuleSiblingsInPathOrder(t *testing.T) {
+	cases := []struct {
+		name, branchPF string
+		want           []string
+	}{
+		{"add", "mod 'acme-alpha', '1.0.0'\nmod 'acme-zeta', '1.0.0'\nmod 'acme-beta', '1.0.0'\n", []string{"alpha", "beta", "zeta"}},
+		{"bump", "mod 'acme-zeta', '1.0.0'\nmod 'acme-alpha', '2.0.0'\n", []string{"alpha", "zeta"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forModes(t, func(t *testing.T, mode string) {
+				f, srv := moduleFixture(t, mode, "mod 'acme-zeta', '1.0.0'\nmod 'acme-alpha', '1.0.0'\n")
+				for _, r := range [][2]string{{"acme-alpha", "1.0.0"}, {"acme-alpha", "2.0.0"}, {"acme-beta", "1.0.0"}, {"acme-zeta", "1.0.0"}} {
+					publish(t, srv, r[0], r[1])
+				}
+				e := f.engine(WithModules())
+				f.mustDeploy(e)
+
+				var created []string
+				e.symlink = func(oldname, newname string) error { created = append(created, newname); return os.Symlink(oldname, newname) }
+				e.rename = func(oldpath, newpath string) error { created = append(created, newpath); return os.Rename(oldpath, newpath) }
+				f.branch("benvin/foo-bar", tc.branchPF)
+				f.mustDeploy(e)
+
+				slot := f.slot("benvin_foo_bar", 1)
+				var got []string
+				for _, p := range created {
+					if rel, ok := strings.CutPrefix(p, slot+"/modules/"); ok {
+						got = append(got, rel)
+					}
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("module entries created in order %v, want %v", got, tc.want)
+				}
+				for _, n := range tc.want {
+					if !exists(filepath.Join(slot, "modules", n, "manifests/init.pp")) {
+						t.Errorf("module %s missing from the branch slot", n)
+					}
+				}
+				seed := slotDir(f.seedDir(), 1)
+				if got := readFile(t, filepath.Join(seed, "modules/alpha/manifests/init.pp")); got != "# acme-alpha 1.0.0\n" {
+					t.Errorf("seed alpha = %q", got)
+				}
+				if mode == config.ModuleModeInline {
+					p := "modules/zeta/manifests/init.pp"
+					if !sameInode(t, filepath.Join(seed, p), filepath.Join(slot, p)) {
+						t.Error("re-placed zeta no longer hardlinked from the seed")
+					}
+				}
+				entries, err := os.ReadDir(slot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, de := range entries {
+					if strings.HasPrefix(de.Name(), moduleTmpPrefix) {
+						t.Errorf("temp dir %s left in the slot", de.Name())
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestFailedSiblingReplaceLeavesCurrentSlots(t *testing.T) {
+	f, srv := moduleFixture(t, config.ModuleModeInline, "mod 'acme-zeta', '1.0.0'\nmod 'acme-alpha', '1.0.0'\n")
+	for _, r := range [][2]string{{"acme-alpha", "1.0.0"}, {"acme-alpha", "2.0.0"}, {"acme-zeta", "1.0.0"}} {
+		publish(t, srv, r[0], r[1])
+	}
+	e := f.engine(WithModules())
+	f.mustDeploy(e)
+
+	e.rename = func(oldpath, newpath string) error {
+		if strings.HasSuffix(newpath, "/modules/zeta") {
+			return errors.New("injected")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	f.branch("benvin/foo-bar", "mod 'acme-zeta', '1.0.0'\nmod 'acme-alpha', '2.0.0'\n")
+	if r := f.deploy(e)["benvin_foo_bar"]; r.Action != ActionFailed || !strings.Contains(fmt.Sprint(r.Err), "injected") {
+		t.Fatalf("result = %+v", r)
+	}
+	for _, slot := range []string{slotDir(f.seedDir(), 1), f.slot("main", 1)} {
+		for _, n := range []string{"alpha", "zeta"} {
+			if got := readFile(t, filepath.Join(slot, "modules", n, "manifests/init.pp")); got != "# acme-"+n+" 1.0.0\n" {
+				t.Errorf("%s %s = %q", slot, n, got)
+			}
+		}
+	}
+	matches, err := filepath.Glob(filepath.Join(f.envDir("benvin_foo_bar"), "*", moduleTmpPrefix+"*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Errorf("temp dirs left: %v", matches)
+	}
 }
