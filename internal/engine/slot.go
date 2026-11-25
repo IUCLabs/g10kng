@@ -192,26 +192,21 @@ func readCurrentRaw(link, envDir string) (n int, target, raw string, err error) 
 	return n, target, raw, nil
 }
 
-// absTarget resolves a link's target text lexically against the link's
-// directory; absolute targets from older layouts are returned as is.
+// absTarget resolves a link's target text the way the kernel does: from the
+// link's real directory. Absolute targets from older layouts are returned as is.
 func absTarget(link, raw string) string {
 	if filepath.IsAbs(raw) {
 		return filepath.Clean(raw)
-	}
-	return filepath.Join(filepath.Dir(link), raw)
-}
-
-// linkTargetDir is the directory holding the link's target, resolving a
-// relative target the way the kernel does: from the link's real directory.
-func linkTargetDir(link, raw string) string {
-	if filepath.IsAbs(raw) {
-		return filepath.Dir(filepath.Clean(raw))
 	}
 	dir := filepath.Dir(link)
 	if real, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = real
 	}
-	return filepath.Dir(filepath.Join(dir, raw))
+	return filepath.Join(dir, raw)
+}
+
+func linkTargetDir(link, raw string) string {
+	return filepath.Dir(absTarget(link, raw))
 }
 
 func sameDir(a, b string) bool {

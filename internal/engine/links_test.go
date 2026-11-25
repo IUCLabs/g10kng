@@ -118,6 +118,59 @@ func TestGCKeepsSlotLinkedRelatively(t *testing.T) {
 	}
 }
 
+// symlinkBasedir points the source's basedir at a symlink whose lexical parent
+// holds no data dir, so only the link's real directory resolves its targets.
+func symlinkBasedir(t *testing.T, f *fixture) {
+	t.Helper()
+	deep := filepath.Join(t.TempDir(), "x", "deep")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	via := filepath.Join(deep, "via")
+	if err := os.Symlink(f.basedir, via); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Sources[0].Basedir = via
+}
+
+func TestStatusResolvesTargetThroughSymlinkedBasedir(t *testing.T) {
+	f := newFixture(t, newRemote(t, baseFiles))
+	f.mustDeploy(f.engine())
+	symlinkBasedir(t, f)
+
+	rows, err := f.engine().Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, row := range rows {
+		if row.Env == "main" {
+			found = true
+			if row.State != string(StateCurrent) || row.Target != f.slot("main", 1) {
+				t.Errorf("main row %+v", row)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("no main row in %+v", rows)
+	}
+}
+
+func TestLinkTargetPathsResolveThroughSymlinkedBasedir(t *testing.T) {
+	f := newFixture(t, newRemote(t, baseFiles))
+	f.mustDeploy(f.engine())
+	symlinkBasedir(t, f)
+
+	targets, err := f.engine().linkTargets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets.infos = nil
+	if !targets.has(f.slot("main", 1)) {
+		t.Errorf("path set %v misses %s", targets.paths, f.slot("main", 1))
+	}
+}
+
 func TestRelTargetFallsBackToAbsoluteAtRoot(t *testing.T) {
 	if got := relTarget("/etc/puppetlabs/code/environments/main", "/data/g10kng/main/1"); got != "/data/g10kng/main/1" {
 		t.Errorf("relTarget = %s", got)

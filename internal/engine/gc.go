@@ -77,9 +77,9 @@ func (e *Engine) envDirs() ([]string, error) {
 	return dirs, errors.Join(errs...)
 }
 
-// linkSet holds every slot a basedir or seed link points at, by path and by
-// identity, so a relative link through a symlinked or remounted dir still
-// matches.
+// linkSet holds every slot a basedir or seed link points at, by resolved path
+// and by identity, so a slot reached through a symlinked or remounted dir
+// still matches.
 type linkSet struct {
 	paths map[string]bool
 	infos []fs.FileInfo
