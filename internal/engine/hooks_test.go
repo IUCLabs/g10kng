@@ -195,6 +195,34 @@ func TestHookBackgroundChildKilledOnExit(t *testing.T) {
 	}
 }
 
+func TestHookBackgroundChildHoldingOutputDoesNotBlock(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	h := shHook("bg", `sleep 30 & echo $! > "$1"; echo hi`, pidFile)
+	start := time.Now()
+	out, err := runHook(t.Context(), h, t.TempDir(), map[string]string{})
+	if took := time.Since(start); took > hookWaitDelay/4 {
+		t.Errorf("hook took %s", took)
+	}
+	if err != nil {
+		t.Fatalf("hook failed: %v", err)
+	}
+	if !strings.Contains(out, "hi") {
+		t.Errorf("output = %q", out)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, pidFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil && !isZombie(pid) {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("background child %d outlived its hook", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func isZombie(pid int) bool {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {

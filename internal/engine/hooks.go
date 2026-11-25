@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,8 +119,14 @@ func runHook(ctx context.Context, h config.Hook, dir string, vars map[string]str
 	cmd.Dir = dir
 	cmd.Env = hookEnv(vars)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = pr.Close() }()
+	cmd.Stdout, cmd.Stderr = pw, pw
 	out := &tailBuffer{limit: hookOutputLimit}
-	cmd.Stdout, cmd.Stderr = out, out
+	copied := make(chan struct{})
 
 	var (
 		mu   sync.Mutex
@@ -133,7 +140,16 @@ func runHook(ctx context.Context, h config.Hook, dir string, vars map[string]str
 		return syscall.Kill(-pgid, syscall.SIGTERM)
 	}
 	cmd.WaitDelay = hookWaitDelay
-	err := cmd.Run()
+	err = cmd.Start()
+	_ = pw.Close()
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		_, _ = io.Copy(out, pr)
+		close(copied)
+	}()
+	err = cmd.Wait()
 	mu.Lock()
 	if kill != nil {
 		kill.Stop()
@@ -141,6 +157,13 @@ func runHook(ctx context.Context, h config.Hook, dir string, vars map[string]str
 	mu.Unlock()
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	select {
+	case <-copied:
+	case <-time.After(hookWaitDelay):
+		// a child that left the process group can hold the pipe open indefinitely
+		_ = pr.Close()
+		<-copied
 	}
 	if err != nil {
 		switch {
