@@ -103,6 +103,7 @@ func newFixture(t *testing.T, r *remote) *fixture {
 	t.Helper()
 	root := t.TempDir()
 	f := &fixture{t: t, remote: r, basedir: filepath.Join(root, "environments"), dataDir: filepath.Join(root, "data"), clock: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	t.Cleanup(func() { _ = removeReadOnly(filepath.Join(f.dataDir, storeDirName)) })
 	raw := "sources:\n  control:\n    remote: " + r.dir + "\n    basedir: " + f.basedir + "\ng10kng:\n  data_dir: " + f.dataDir + "\n  workers: 4\n"
 	cfg, err := config.Parse([]byte(raw))
 	if err != nil {

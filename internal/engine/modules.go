@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,8 @@ type ModuleRecord struct {
 	Source  string `yaml:"source"`
 	SHA     string `yaml:"sha,omitempty"`
 	Version string `yaml:"version,omitempty"`
+	// Store is the module store key the module links to; empty when inline.
+	Store string `yaml:"store,omitempty"`
 }
 
 // WithModules deploys the slot's Puppetfile modules as a build step, ordered
@@ -57,6 +60,8 @@ func (e *ModuleError) Error() string {
 }
 
 func (e *ModuleError) Unwrap() error { return e.Err }
+
+const moduleTmpPrefix = ".g10kng-module-"
 
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
@@ -124,8 +129,8 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 		want[r.Path] = true
 	}
 	var gone []string
-	for p := range seed {
-		if !want[p] {
+	for p, r := range seed {
+		if !want[p] && r.Store == "" {
 			gone = append(gone, p)
 		}
 	}
@@ -138,23 +143,29 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 			return fmt.Errorf("remove module %s: %w", p, err)
 		}
 	}
-	var todo []int
+	var todo, kept []int
 	for i, r := range recs {
-		if old, ok := seed[r.Path]; ok && old == r {
-			if fi, err := os.Lstat(filepath.Join(b.Dir, r.Path)); err == nil && fi.IsDir() {
-				continue
+		if r.Store == "" {
+			if old, ok := seed[r.Path]; ok && old == r {
+				if fi, err := os.Lstat(filepath.Join(b.Dir, r.Path)); err == nil && fi.IsDir() {
+					kept = append(kept, i)
+					continue
+				}
 			}
 		}
 		todo = append(todo, i)
 	}
-	err = e.eachModule(ctx, todo, func(ctx context.Context, i int) error {
-		m := pf.Modules[i]
-		if err := e.materialise(ctx, b.Dir, m, recs[i]); err != nil {
-			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+	dirty := map[string]bool{}
+	for _, i := range todo {
+		dirty[path.Dir(recs[i].Path)] = true
+	}
+	var moved []int
+	for _, i := range kept {
+		if dirty[path.Dir(recs[i].Path)] {
+			moved = append(moved, i)
 		}
-		return nil
-	})
-	if err != nil {
+	}
+	if err := e.placeModules(ctx, b.Dir, pf, recs, todo, moved); err != nil {
 		return err
 	}
 	b.Modules = recs
@@ -251,6 +262,9 @@ func (e *Engine) resolveModules(ctx context.Context, pf *puppetfile.Puppetfile, 
 		rec, err := e.resolveModule(ctx, branch, m, m.Dir(pf.ModuleDir), prev)
 		if err != nil {
 			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+		}
+		if e.storeMode() {
+			rec.Store = storeKey(rec)
 		}
 		recs[i] = rec
 		return nil
@@ -428,22 +442,112 @@ func (e *Engine) resolveForge(ctx context.Context, m puppetfile.Module, dir stri
 	return rec, nil
 }
 
-func (e *Engine) materialise(ctx context.Context, slot string, m puppetfile.Module, rec ModuleRecord) error {
-	if err := removeModuleDir(slot, rec.Path); err != nil {
-		return err
+// placeModules builds the todo modules in parallel, then creates their slot
+// entries one by one in path order: Puppet walks module dirs unsorted, so
+// entry order decides which module wins a file shared through a merged mount.
+// Unchanged inline modules in moved share a parent dir with a todo module;
+// they are detached into temp dirs and re-placed so siblings stay sorted.
+// Store links are all recreated so the order does not depend on the seed.
+func (e *Engine) placeModules(ctx context.Context, slot string, pf *puppetfile.Puppetfile, recs []ModuleRecord, todo, moved []int) error {
+	built := make([]string, len(recs))
+	var tmps []string
+	var mu sync.Mutex
+	track := func(t string) {
+		mu.Lock()
+		tmps = append(tmps, t)
+		mu.Unlock()
 	}
-	dst := filepath.Join(slot, filepath.FromSlash(rec.Path))
-	if rec.Type == ModuleGit {
-		return e.cacheFor(m.Git).export(ctx, rec.SHA, dst)
-	}
-	client := e.forgeClient()
-	tarball, err := e.memo.do("tarball\x00"+rec.Name+"\x00"+rec.Version, func() (string, error) {
-		return client.Tarball(e.runCtx, rec.Name, rec.Version)
+	defer func() {
+		for _, t := range tmps {
+			_ = removeReadOnly(t)
+		}
+	}()
+	err := e.eachModule(ctx, todo, func(ctx context.Context, i int) error {
+		m, rec := pf.Modules[i], recs[i]
+		var src string
+		var err error
+		if rec.Store != "" {
+			src, err = e.ensureEntry(m, rec)
+		} else {
+			src, err = e.fillTemp(ctx, slot, m, rec, track)
+		}
+		if err != nil {
+			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+		}
+		built[i] = src
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	return forge.Extract(tarball, dst)
+	for _, i := range moved {
+		m := pf.Modules[i]
+		src, err := detachModule(slot, recs[i].Path, track)
+		if err != nil {
+			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+		}
+		built[i] = src
+	}
+	order := slices.Concat(todo, moved)
+	slices.SortFunc(order, func(a, b int) int {
+		pa, pb := recs[a].Path, recs[b].Path
+		return cmp.Or(strings.Compare(path.Dir(pa), path.Dir(pb)), strings.Compare(path.Base(pa), path.Base(pb)))
+	})
+	for _, i := range order {
+		m := pf.Modules[i]
+		if err := e.placeModule(slot, recs[i], built[i]); err != nil {
+			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+		}
+	}
+	return nil
+}
+
+// detachModule moves a module tree out of its slot path into a temp dir
+// inside the slot, so re-placing it is a rename and its hardlinks stay
+// shared. track receives the temp dir to remove afterwards.
+func detachModule(slot, rel string, track func(string)) (string, error) {
+	if err := checkModulePath(slot, rel); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp(slot, moduleTmpPrefix)
+	if err != nil {
+		return "", err
+	}
+	track(tmp)
+	dst := filepath.Join(tmp, "m")
+	return dst, os.Rename(filepath.Join(slot, filepath.FromSlash(rel)), dst)
+}
+
+// fillTemp fills the module into a temp dir inside the slot, so placing it
+// is a rename. track receives the temp dir to remove afterwards.
+func (e *Engine) fillTemp(ctx context.Context, slot string, m puppetfile.Module, rec ModuleRecord, track func(string)) (string, error) {
+	tmp, err := os.MkdirTemp(slot, moduleTmpPrefix)
+	if err != nil {
+		return "", err
+	}
+	track(tmp)
+	dst := filepath.Join(tmp, "m")
+	return dst, e.fillModule(ctx, m, rec, dst)
+}
+
+// placeModule replaces the slot's module path with a link to the store entry
+// or the filled temp dir src.
+func (e *Engine) placeModule(slot string, rec ModuleRecord, src string) error {
+	if err := removeModuleDir(slot, rec.Path); err != nil {
+		return err
+	}
+	dst := filepath.Join(slot, filepath.FromSlash(rec.Path))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if rec.Store == "" {
+		return e.rename(src, dst)
+	}
+	target, err := filepath.Rel(filepath.Dir(dst), src)
+	if err != nil {
+		return err
+	}
+	return e.symlink(target, dst)
 }
 
 // removeModuleDir unlinks a module tree from the slot. Files may be hardlinks

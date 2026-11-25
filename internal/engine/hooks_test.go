@@ -29,7 +29,7 @@ func hookEngine(f *fixture, opts ...Option) *Engine {
 
 func TestHooksRunAroundModulesAndNeverInSeed(t *testing.T) {
 	bind := newModuleRepo(t, map[string]string{"manifests/init.pp": "class bind {}\n"})
-	f, _ := moduleFixture(t, "")
+	f, _ := moduleFixture(t, config.ModuleModeStore, "")
 	f.branch("feature", "mod 'bind', :git => '"+bind.dir+"'\n")
 	log := filepath.Join(t.TempDir(), "hooks.log")
 	probe := `test -e modules/bind/manifests/init.pp && m=with || m=without; echo "$G10KNG_ENV $2 $m" >> "$1"`

@@ -34,6 +34,12 @@ const (
 	SeedModeCheckout = "checkout"
 )
 
+// ModuleMode selects how Puppetfile modules land in a slot.
+const (
+	ModuleModeStore  = "store"
+	ModuleModeInline = "inline"
+)
+
 type Config struct {
 	CacheDir string
 	Sources  []Source
@@ -58,6 +64,7 @@ type G10kng struct {
 	RetiredRetention  time.Duration     `yaml:"retired_retention"`
 	Workers           int               `yaml:"workers"`
 	SeedMode          string            `yaml:"seed_mode"`
+	ModuleMode        string            `yaml:"module_mode"`
 	PreHooks          []Hook            `yaml:"pre_hooks"`
 	PostHooks         []Hook            `yaml:"post_hooks"`
 	PuppetserverFlush PuppetserverFlush `yaml:"puppetserver_flush"`
@@ -277,6 +284,9 @@ func (c *Config) applyDefaults() {
 	if g.SeedMode == "" {
 		g.SeedMode = SeedModeHardlink
 	}
+	if g.ModuleMode == "" {
+		g.ModuleMode = ModuleModeStore
+	}
 	for _, hooks := range [][]Hook{g.PreHooks, g.PostHooks} {
 		for i := range hooks {
 			if hooks[i].Timeout == 0 {
@@ -342,6 +352,9 @@ func (c *Config) Validate() error {
 	}
 	if g.SeedMode != SeedModeHardlink && g.SeedMode != SeedModeCheckout {
 		errs = append(errs, fmt.Errorf("g10kng.seed_mode must be %q or %q, got %q", SeedModeHardlink, SeedModeCheckout, g.SeedMode))
+	}
+	if g.ModuleMode != ModuleModeStore && g.ModuleMode != ModuleModeInline {
+		errs = append(errs, fmt.Errorf("g10kng.module_mode must be %q or %q, got %q", ModuleModeStore, ModuleModeInline, g.ModuleMode))
 	}
 	seen := map[string]bool{}
 	for _, set := range []struct {

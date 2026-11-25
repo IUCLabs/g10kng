@@ -33,6 +33,7 @@ func TestParseDefaults(t *testing.T) {
 			RetiredRetention:  time.Hour,
 			Workers:           8,
 			SeedMode:          SeedModeHardlink,
+			ModuleMode:        ModuleModeStore,
 			PuppetserverFlush: PuppetserverFlush{URL: DefaultPuppetserverURL},
 		},
 	}
@@ -148,6 +149,7 @@ func TestParseErrors(t *testing.T) {
 		{"unknown hook key", minimal + "g10kng:\n  post_hooks:\n    - name: a\n      cmd: [x]\n", []string{`unknown key "cmd"`}},
 		{"negative workers", minimal + "g10kng:\n  workers: -2\n", []string{"g10kng.workers must be positive, got -2"}},
 		{"zero workers", minimal + "g10kng:\n  workers: 0\n", []string{"g10kng.workers must be positive, got 0"}},
+		{"unknown module mode", minimal + "g10kng:\n  module_mode: copy\n", []string{`g10kng.module_mode must be "store" or "inline", got "copy"`}},
 		{"unknown seed mode", minimal + "g10kng:\n  seed_mode: copy\n", []string{`g10kng.seed_mode must be "hardlink" or "checkout", got "copy"`}},
 		{"sources not a mapping", "sources: [a]\n", []string{"sources: line 1: must be a mapping"}},
 		{"duplicate source after symbol strip", "sources:\n  a:\n    remote: r\n  :a:\n    remote: s\n", []string{`sources: line 4: duplicate source "a"`}},
@@ -284,5 +286,15 @@ func TestParseSeedMode(t *testing.T) {
 	}
 	if cfg.G10kng.SeedMode != SeedModeCheckout {
 		t.Errorf("seed_mode = %q, want checkout", cfg.G10kng.SeedMode)
+	}
+}
+
+func TestParseModuleMode(t *testing.T) {
+	cfg, err := Parse([]byte(minimal + "g10kng:\n  module_mode: inline\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.G10kng.ModuleMode != ModuleModeInline {
+		t.Errorf("module_mode = %q, want inline", cfg.G10kng.ModuleMode)
 	}
 }
