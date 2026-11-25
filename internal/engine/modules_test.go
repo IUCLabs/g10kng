@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
 	"github.com/IUCLabs/g10kng/internal/forge/forgetest"
@@ -393,5 +395,139 @@ func TestModuleDirOverlappingTrackedPathFailsSlot(t *testing.T) {
 	}
 	if res["main"].Action != ActionDeployed {
 		t.Errorf("main: %+v", res["main"])
+	}
+}
+
+func TestSeedLeftoverHoldingTrackedPathFailsSlot(t *testing.T) {
+	f, srv := moduleFixture(t, "mod 'acme-app', '1.0.0'\n")
+	publish(t, srv, "acme-app", "1.0.0")
+	f.remote.checkout("-b", "x")
+	f.remote.commit(map[string]string{"Puppetfile": "# no modules\n", "modules/app/README": "tracked\n"})
+	f.remote.checkout("main")
+	res := f.deploy(f.engine(WithModules()))
+
+	if r := res["x"]; r.Action != ActionFailed || !strings.Contains(r.Err.Error(), "seed module dir modules/app holds modules/app/README tracked") {
+		t.Fatalf("x: %+v", r)
+	}
+	if exists(metaPath(f.envDir("x"), 1)) || exists(f.link("x")) {
+		t.Error("slot dropping a tracked file produced metadata or a link")
+	}
+	if !exists(filepath.Join(slotDir(f.seedDir(), 1), "modules/app/manifests/init.pp")) {
+		t.Error("seed module removed")
+	}
+	if res["main"].Action != ActionDeployed {
+		t.Errorf("main: %+v", res["main"])
+	}
+}
+
+func TestUnreachableModuleKeepsUnchangedSlot(t *testing.T) {
+	for _, c := range []struct {
+		name, module string
+		breakIt      func(lib *remote, srv *forgetest.Server)
+	}{
+		{"git", "lib", func(lib *remote, _ *forgetest.Server) {
+			if err := os.Rename(lib.dir, lib.dir+".gone"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"forge", "moving", func(_ *remote, srv *forgetest.Server) { srv.Close() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lib := newModuleRepo(t, map[string]string{"manifests/init.pp": "v1\n"})
+			f, srv := moduleFixture(t, "mod 'lib', :git => '"+lib.dir+"', :branch => 'main'\nmod 'acme-moving', :latest\n")
+			publish(t, srv, "acme-moving", "1.0.0")
+			var buf bytes.Buffer
+			e := f.engine(WithModules(), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
+			f.mustDeploy(e)
+			c.breakIt(lib, srv)
+
+			res := f.deploy(e)
+			if r := res["main"]; r.Action != ActionUnchanged || r.Err != nil || r.Slot != 1 {
+				t.Fatalf("unchanged control sha: %+v", r)
+			}
+			if f.target("main") != f.slot("main", 1) {
+				t.Errorf("link moved to %s", f.target("main"))
+			}
+			log := buf.String()
+			if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "env=main") || !strings.Contains(log, "module="+c.module) {
+				t.Errorf("no warning naming env and module; log:\n%s", log)
+			}
+
+			f.remote.commit(map[string]string{"data/common.yaml": "---\nkey: changed\n"})
+			if r := f.deploy(e)["main"]; r.Action != ActionFailed || !strings.Contains(r.Err.Error(), "module "+c.module+" ") {
+				t.Errorf("changed control sha: %+v", r)
+			}
+			if f.target("main") != f.slot("main", 1) {
+				t.Errorf("link moved to %s after failed build", f.target("main"))
+			}
+		})
+	}
+}
+
+func TestEachModuleSharedSemaphoreBoundsConcurrency(t *testing.T) {
+	const capacity = 3
+	e := &Engine{modSem: make(chan struct{}, capacity)}
+	idx := make([]int, 40)
+	for i := range idx {
+		idx[i] = i
+	}
+	var mu sync.Mutex
+	running, peak := 0, 0
+	fn := func(context.Context, int) error {
+		mu.Lock()
+		running++
+		peak = max(peak, running)
+		mu.Unlock()
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return nil
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if err := e.eachModule(context.Background(), idx, fn); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if peak > capacity {
+		t.Errorf("peak concurrency %d exceeds semaphore capacity %d", peak, capacity)
+	}
+	if peak < 2 {
+		t.Errorf("peak concurrency %d; calls never overlapped", peak)
+	}
+}
+
+func TestEachModuleReturnsOnParentCancel(t *testing.T) {
+	e := &Engine{modSem: make(chan struct{}, 2)}
+	idx := make([]int, 20)
+	for i := range idx {
+		idx[i] = i
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{}, len(idx))
+	done := make(chan error, 1)
+	go func() {
+		done <- e.eachModule(ctx, idx, func(ctx context.Context, _ int) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("eachModule hung after parent cancel")
+	}
+	if n := len(e.modSem); n != 0 {
+		t.Errorf("%d semaphore slots leaked", n)
 	}
 }
