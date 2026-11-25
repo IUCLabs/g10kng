@@ -45,6 +45,19 @@ func WithModules() Option {
 	}
 }
 
+// ModuleError is a failure to resolve or materialise one Puppetfile module.
+type ModuleError struct {
+	Name string
+	Line int
+	Err  error
+}
+
+func (e *ModuleError) Error() string {
+	return fmt.Sprintf("module %s (Puppetfile line %d): %v", e.Name, e.Line, e.Err)
+}
+
+func (e *ModuleError) Unwrap() error { return e.Err }
+
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // memo runs each keyed call once per deploy and shares its result, so a
@@ -110,10 +123,17 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 	for _, r := range recs {
 		want[r.Path] = true
 	}
+	var gone []string
 	for p := range seed {
-		if want[p] {
-			continue
+		if !want[p] {
+			gone = append(gone, p)
 		}
+	}
+	slices.Sort(gone)
+	if err := checkLeftovers(ctx, b.Dir, gone); err != nil {
+		return err
+	}
+	for _, p := range gone {
 		if err := removeModuleDir(b.Dir, p); err != nil {
 			return fmt.Errorf("remove module %s: %w", p, err)
 		}
@@ -130,7 +150,7 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 	err = e.eachModule(ctx, todo, func(ctx context.Context, i int) error {
 		m := pf.Modules[i]
 		if err := e.materialise(ctx, b.Dir, m, recs[i]); err != nil {
-			return fmt.Errorf("module %s (Puppetfile line %d): %w", m.Name, m.Line, err)
+			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
 		}
 		return nil
 	})
@@ -144,28 +164,63 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 // checkUntracked refuses module dirs holding control-repo content: replacing
 // them would drop tracked files while the metadata still names the commit.
 func checkUntracked(ctx context.Context, slot string, pf *puppetfile.Puppetfile, recs []ModuleRecord) error {
-	if len(recs) == 0 {
-		return nil
+	paths := make([]string, len(recs))
+	for i, r := range recs {
+		paths[i] = r.Path
+	}
+	tracked, i, err := trackedUnder(ctx, slot, paths)
+	if err != nil || tracked == "" {
+		return err
+	}
+	if i < 0 {
+		return fmt.Errorf("module dir holds %s tracked by the control repository", tracked)
+	}
+	m := pf.Modules[i]
+	return fmt.Errorf("module %s (Puppetfile line %d): %s holds %s tracked by the control repository", m.Name, m.Line, recs[i].Path, tracked)
+}
+
+// checkLeftovers refuses to remove seed module dirs this environment's
+// control repository tracks files in.
+func checkLeftovers(ctx context.Context, slot string, paths []string) error {
+	for _, p := range paths {
+		if err := checkModulePath(slot, p); err != nil {
+			return err
+		}
+	}
+	tracked, i, err := trackedUnder(ctx, slot, paths)
+	if err != nil || tracked == "" {
+		return err
+	}
+	if i < 0 {
+		return fmt.Errorf("seed module dir holds %s tracked by the control repository", tracked)
+	}
+	return fmt.Errorf("seed module dir %s holds %s tracked by the control repository", paths[i], tracked)
+}
+
+// trackedUnder returns the first file the slot's index tracks under any of
+// paths and the index of the path holding it, or -1 when none matches.
+func trackedUnder(ctx context.Context, slot string, paths []string) (string, int, error) {
+	if len(paths) == 0 {
+		return "", -1, nil
 	}
 	args := []string{"ls-files", "-z", "--"}
-	for _, r := range recs {
-		args = append(args, ":(literal)"+r.Path)
+	for _, p := range paths {
+		args = append(args, ":(literal)"+p)
 	}
 	out, err := runGit(ctx, slot, args...)
 	if err != nil {
-		return err
+		return "", -1, err
 	}
 	tracked, _, _ := strings.Cut(out, "\x00")
 	if tracked == "" {
-		return nil
+		return "", -1, nil
 	}
-	for i, r := range recs {
-		if tracked == r.Path || strings.HasPrefix(tracked, r.Path+"/") {
-			m := pf.Modules[i]
-			return fmt.Errorf("module %s (Puppetfile line %d): %s holds %s tracked by the control repository", m.Name, m.Line, r.Path, tracked)
+	for i, p := range paths {
+		if tracked == p || strings.HasPrefix(tracked, p+"/") {
+			return tracked, i, nil
 		}
 	}
-	return fmt.Errorf("module dir holds %s tracked by the control repository", tracked)
+	return tracked, -1, nil
 }
 
 func readPuppetfile(read func() ([]byte, error)) (*puppetfile.Puppetfile, error) {
@@ -195,7 +250,7 @@ func (e *Engine) resolveModules(ctx context.Context, pf *puppetfile.Puppetfile, 
 		m := pf.Modules[i]
 		rec, err := e.resolveModule(ctx, branch, m, m.Dir(pf.ModuleDir), prev)
 		if err != nil {
-			return fmt.Errorf("module %s (Puppetfile line %d): %w", m.Name, m.Line, err)
+			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
 		}
 		recs[i] = rec
 		return nil

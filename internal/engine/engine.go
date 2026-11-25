@@ -255,6 +255,11 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 	}
 	if m := st.metas[st.current]; m != nil && m.SHA == ref.sha {
 		fresh, err := e.modulesFresh(ctx, ref, m)
+		var modErr *ModuleError
+		if errors.As(err, &modErr) {
+			e.log.Warn("module freshness check failed; keeping current slot", "env", ref.name, "slot", st.current, "module", modErr.Name, "err", modErr.Err)
+			fresh, err = true, nil
+		}
 		if err != nil {
 			return fail(err)
 		}
