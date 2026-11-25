@@ -11,7 +11,8 @@ shared RWX volume in Kubernetes.
 ## Usage
 
 ```
-g10kng deploy [env...]   build and swap in changed environments
+g10kng deploy [env...]   build and swap in changed environments, then gc
+                         (--no-gc skips the gc)
 g10kng status            show current and retired slots
 g10kng gc                remove expired retired slots and failed builds
 ```
@@ -38,7 +39,8 @@ g10kng:
   pre_hooks: []                # run before Puppetfile modules deploy
   post_hooks:                  # run after modules, before the swap
     - name: generate-types
-      command: ["/opt/puppetlabs/bin/puppet", "generate", "types", "--environment", "{{env}}"]
+      command: ["/opt/puppetlabs/bin/puppet", "generate", "types",
+                "--environment", "{{env}}", "--environmentpath", "{{environmentpath}}"]
       timeout: 5m              # default
   puppetserver_flush:
     enabled: false             # default
@@ -47,9 +49,6 @@ g10kng:
     key: /etc/puppetlabs/puppet/ssl/private_keys/host.pem
     ca: /etc/puppetlabs/puppet/ssl/certs/ca.pem
 ```
-
-Hooks must only create new files: slots share inodes with the seed slot, so an
-in-place edit would corrupt the seed and sibling slots.
 
 `seed_mode: hardlink` populates each slot by hardlinking the seed slot and
 rewriting only differing files; `checkout` does a full checkout of the target
@@ -68,6 +67,56 @@ collide.
 Environment names are the branch with every non-word character replaced by `_`
 (`benvin/foo-bar` -> `benvin_foo_bar`), prefixed with `<prefix>_` when the
 source sets `prefix` (`true` uses the source name).
+
+## Hooks
+
+`pre_hooks` run after the checkout and before Puppetfile modules deploy,
+`post_hooks` after modules; both run before metadata is written and the link
+swapped. They never run in the seed. Each hook is exec'd without a shell, in
+order, with the slot dir as cwd. These placeholders are expanded in every
+argument and exported as `G10KNG_<NAME>`:
+
+| placeholder | value |
+|---|---|
+| `{{env}}`, `{{branch}}`, `{{sha}}`, `{{source}}` | environment being built |
+| `{{slot}}`, `{{slot_dir}}` | slot number and its directory |
+| `{{environmentpath}}` | temp dir whose `<env>` links to the new slot |
+
+The basedir link still names the old slot while hooks run, so tools that
+resolve environments by name (`puppet generate types`) must be pointed at
+`{{environmentpath}}` to write into the new slot. Unknown placeholders are
+rejected at config load.
+
+A hook exceeding its `timeout`, or a cancelled deploy, gets SIGTERM sent to its
+process group, then SIGKILL 10s later. A failing hook fails the slot: no
+metadata, no swap, the old slot stays current; the last 64KiB of its output
+is logged.
+
+Hooks must only create new files (unlink and create, never write in place):
+slots share inodes with the seed slot, so an in-place edit would corrupt the
+seed and sibling slots. `puppet generate types` is safe as long as
+`.resource_types` is not committed to the control repo: in a fresh slot it
+only creates files.
+
+## Garbage collection
+
+`g10kng gc`, and every `deploy` unless `--no-gc`, takes the deploy lock and
+removes slots no link points at that either have no metadata (failed builds)
+or were retired more than `retired_retention` ago; links are re-read before
+each removal. A slot dir is renamed aside before it is deleted and its
+metadata removed last, so a crash mid-gc never leaves a half-deleted slot
+that could be restored; the next gc finishes the job. Caches get
+`git worktree prune`. Env dirs and their `.last-slot` are never removed, so a
+recreated branch never reuses a slot number.
+
+## Puppetserver cache flush
+
+With `puppetserver_flush.enabled`, once all environments are built every
+swapped or removed environment gets
+`DELETE <url>/puppet-admin-api/v1/environment-cache?environment=<env>` using
+the client cert/key and CA given (at most `workers` in flight). A failed flush
+is logged as a warning and never fails the deploy; after the first connect or
+timeout error the rest of the run's flushes are skipped.
 
 ## Puppetfile modules
 
@@ -109,11 +158,13 @@ is still rebuilt when a module branch, tag or `:latest` release moved.
 <data_dir>/
   .lock                                     flock, one run per data_dir
   .cache/                                   bare git repos per source/module
+  .hooks/                                   per-hook environmentpath, temporary
   seed/<source>/<N>/                        pristine default branch, no hooks
   seed/<source>/current -> <N>              seed's current slot, never in basedir
   <env>/<N>/                                slot (worktree + modules)
   <env>/<N>.yaml                            slot metadata, written on success
   <env>/.last-slot                          highest slot number ever allocated
+  <env>/.gc-<N>/                            slot being deleted by gc
 ```
 
 A slot is `git worktree add --no-checkout` from the bare cache, hardlinked
@@ -123,9 +174,7 @@ only for a fully built slot; the basedir symlink is the source of truth and
 metadata is reconciled to it at the start of every run and around every swap.
 A branch deleted on the remote has its symlink removed and its slots retired;
 a source that fails to fetch, has no branches or no default branch removes
-nothing. At the end of every deploy, slot dirs without metadata that no link
-targets (failed builds) are deleted and the caches' worktrees pruned; their
-numbers are never reused.
+nothing.
 The env name `seed` is reserved.
 
 ## Development

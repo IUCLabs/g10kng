@@ -25,6 +25,8 @@ type Build struct {
 	Slot    int
 	Dir     string
 	SeedDir string
+	// Seed marks a build of the pristine seed slot, which hooks never touch.
+	Seed bool
 	// Modules is the slot's Puppetfile resolution, recorded in its metadata.
 	Modules []ModuleRecord
 }

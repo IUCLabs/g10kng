@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,13 +58,12 @@ func TestInvalidConfigFailsEverySubcommand(t *testing.T) {
 	}
 }
 
-func TestGCNotImplemented(t *testing.T) {
+func TestPositionalArgsRejected(t *testing.T) {
 	good := writeConfig(t, "sources:\n  p:\n    remote: r\n")
-	if _, err := run(t, "gc", "--config", good); !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("gc: err = %v", err)
-	}
-	if _, err := run(t, "status", "extra", "--config", good); err == nil {
-		t.Error("status accepted positional args")
+	for _, sub := range []string{"status", "gc"} {
+		if _, err := run(t, sub, "extra", "--config", good); err == nil {
+			t.Errorf("%s accepted positional args", sub)
+		}
 	}
 }
 
@@ -116,5 +114,52 @@ func TestDeployAndStatus(t *testing.T) {
 	}
 	if !strings.Contains(out, "seed/puppet") {
 		t.Errorf("status missing seed:\n%s", out)
+	}
+}
+
+func TestDeployRunsHooksAndGCCollects(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	root := t.TempDir()
+	repo := filepath.Join(root, "control")
+	git(t, "", "init", "--quiet", "-b", "production", repo)
+	commit := func(body string) {
+		if err := os.WriteFile(filepath.Join(repo, "environment.conf"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", "-A")
+		git(t, repo, "commit", "--quiet", "-m", body)
+	}
+	commit("a\n")
+	cfg := writeConfig(t, "sources:\n  puppet:\n    remote: "+repo+"\n    basedir: "+root+"/envs\n"+
+		"g10kng:\n  data_dir: "+root+"/data\n  retired_retention: 1ns\n"+
+		"  post_hooks:\n    - {name: mark, command: [touch, \"{{slot_dir}}/.hooked\"]}\n")
+
+	if out, err := run(t, "deploy", "--config", cfg); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "envs", "production", ".hooked")); err != nil {
+		t.Errorf("post hook did not run: %v", err)
+	}
+	commit("b\n")
+	out, err := run(t, "deploy", "--no-gc", "--config", cfg)
+	if err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data", "production", "1")); err != nil {
+		t.Fatalf("--no-gc removed the retired slot: %v", err)
+	}
+	out, err = run(t, "gc", "--config", cfg)
+	if err != nil {
+		t.Fatalf("gc: %v\n%s", err, out)
+	}
+	if !regexp.MustCompile(`production\s+collected\s+1\s`).MatchString(out) {
+		t.Errorf("gc output:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data", "production", "1")); err == nil {
+		t.Error("gc kept the expired retired slot")
+	}
+	if _, err := os.Stat(filepath.Join(root, "envs", "production", "environment.conf")); err != nil {
+		t.Errorf("current slot damaged: %v", err)
 	}
 }

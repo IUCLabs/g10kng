@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"text/tabwriter"
@@ -11,8 +10,6 @@ import (
 	"github.com/IUCLabs/g10kng/internal/engine"
 	"github.com/spf13/cobra"
 )
-
-var ErrNotImplemented = errors.New("not implemented")
 
 func NewRootCmd(version string) *cobra.Command {
 	var configPath string
@@ -25,33 +22,44 @@ func NewRootCmd(version string) *cobra.Command {
 	}
 	root.PersistentFlags().StringVar(&configPath, "config", config.DefaultPath, "path to r10k.yaml")
 
-	newEngine := func(cmd *cobra.Command) (*engine.Engine, error) {
+	newEngine := func(cmd *cobra.Command, opts ...engine.Option) (*engine.Engine, error) {
 		cfg, err := config.Load(configPath)
 		if err != nil {
 			return nil, err
 		}
 		log := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
-		return engine.New(cfg, engine.WithLogger(log), engine.WithModules()), nil
+		opts = append([]engine.Option{engine.WithLogger(log), engine.WithPreHooks(), engine.WithModules(), engine.WithPostHooks()}, opts...)
+		return engine.New(cfg, opts...), nil
 	}
+	printResults := func(cmd *cobra.Command, results []engine.Result) {
+		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+		for _, r := range results {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Env, r.Action, slotString(r.Slot), shortSHA(r.SHA))
+		}
+		_ = w.Flush()
+	}
+
+	var noGC bool
 
 	deploy := &cobra.Command{
 		Use:   "deploy [env...]",
 		Short: "Build and atomically swap in changed environments",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := newEngine(cmd)
+			var opts []engine.Option
+			if noGC {
+				opts = append(opts, engine.WithoutGC())
+			}
+			e, err := newEngine(cmd, opts...)
 			if err != nil {
 				return err
 			}
 			results, err := e.Deploy(cmd.Context(), args)
-			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-			for _, r := range results {
-				_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Env, r.Action, slotString(r.Slot), shortSHA(r.SHA))
-			}
-			_ = w.Flush()
+			printResults(cmd, results)
 			return err
 		},
 	}
+	deploy.Flags().BoolVar(&noGC, "no-gc", false, "skip garbage collection after the deploy")
 
 	status := &cobra.Command{
 		Use:   "status",
@@ -84,10 +92,13 @@ func NewRootCmd(version string) *cobra.Command {
 		Short: "Remove expired retired slots and failed builds",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if _, err := config.Load(configPath); err != nil {
+			e, err := newEngine(cmd)
+			if err != nil {
 				return err
 			}
-			return fmt.Errorf("%s: %w", cmd.Name(), ErrNotImplemented)
+			results, err := e.GC(cmd.Context())
+			printResults(cmd, results)
+			return err
 		},
 	}
 

@@ -48,12 +48,15 @@ type Engine struct {
 	beforeSwap func(env string, slot int) error
 	link       func(oldname, newname string) error
 	remove     func(name string) error
+	removeAll  func(path string) error
 	fileSem    chan struct{}
 	modSem     chan struct{}
 	http       *http.Client
 	memo       *memo
 	runCtx     context.Context
 	modules    bool
+	noGC       bool
+	flusher    flusher
 
 	mu     sync.Mutex
 	caches map[string]*cache
@@ -69,19 +72,23 @@ func WithSteps(steps ...BuildStep) Option {
 	return func(e *Engine) { e.steps = append(e.steps, steps...) }
 }
 
+// WithoutGC skips gc at the end of Deploy.
+func WithoutGC() Option { return func(e *Engine) { e.noGC = true } }
+
 func New(cfg *config.Config, opts ...Option) *Engine {
 	e := &Engine{
-		cfg:     cfg,
-		log:     slog.New(slog.DiscardHandler),
-		now:     func() time.Time { return time.Now().UTC() },
-		caches:  map[string]*cache{},
-		link:    os.Link,
-		remove:  os.Remove,
-		fileSem: make(chan struct{}, max(cfg.G10kng.Workers, 1)),
-		modSem:  make(chan struct{}, max(cfg.G10kng.Workers, 1)),
-		http:    &http.Client{Timeout: httpTimeout},
-		memo:    newMemo(),
-		runCtx:  context.Background(),
+		cfg:       cfg,
+		log:       slog.New(slog.DiscardHandler),
+		now:       func() time.Time { return time.Now().UTC() },
+		caches:    map[string]*cache{},
+		link:      os.Link,
+		remove:    os.Remove,
+		removeAll: os.RemoveAll,
+		fileSem:   make(chan struct{}, max(cfg.G10kng.Workers, 1)),
+		modSem:    make(chan struct{}, max(cfg.G10kng.Workers, 1)),
+		http:      &http.Client{Timeout: httpTimeout},
+		memo:      newMemo(),
+		runCtx:    context.Background(),
 	}
 	for _, o := range opts {
 		o(e)
@@ -99,13 +106,14 @@ type envRef struct {
 	cache  *cache
 	dir    string
 	link   string
+	seed   bool
 }
 
 func (e *Engine) dataDir() string { return e.cfg.G10kng.DataDir }
 
 func (e *Engine) seedRef(src config.Source) envRef {
 	dir := filepath.Join(e.dataDir(), SeedEnv, src.Name)
-	return envRef{name: SeedEnv + "/" + src.Name, source: src.Name, dir: dir, link: filepath.Join(dir, "current")}
+	return envRef{name: SeedEnv + "/" + src.Name, source: src.Name, dir: dir, link: filepath.Join(dir, "current"), seed: true}
 }
 
 func (e *Engine) cacheFor(remote string) *cache {
@@ -197,17 +205,28 @@ func (e *Engine) Deploy(ctx context.Context, only []string) ([]Result, error) {
 			queue = append(queue, refs[0])
 		}
 	}
-	results = append(results, e.deployAll(ctx, queue, seeds)...)
+	deployed := e.deployAll(ctx, queue, seeds)
+	results = append(results, deployed...)
+	var flush []string
+	for _, r := range deployed {
+		if r.Action == ActionDeployed || r.Action == ActionRestored {
+			flush = append(flush, r.Env)
+		}
+	}
 
 	if len(only) == 0 {
-		removed, err := e.removeGone(envs, failedSources)
+		removed, unlinked, err := e.removeGone(envs, failedSources)
 		results = append(results, removed...)
+		flush = append(flush, unlinked...)
 		if err != nil {
 			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
 		}
 	}
-	if err := e.gcFailed(ctx); err != nil {
-		results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
+	e.flushAll(ctx, flush)
+	if !e.noGC {
+		if _, err := e.gc(ctx); err != nil {
+			results = append(results, Result{Env: "*", Action: ActionFailed, Err: err})
+		}
 	}
 
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Env < results[j].Env })
@@ -292,7 +311,7 @@ func (e *Engine) deployEnv(ctx context.Context, ref envRef, seedDir string) Resu
 	if err := writeLastSlot(ref.dir, n); err != nil {
 		return fail(err)
 	}
-	b := &Build{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, Dir: slotDir(ref.dir, n), SeedDir: seedDir}
+	b := &Build{Env: ref.name, Branch: ref.branch, Source: ref.source, SHA: ref.sha, Slot: n, Dir: slotDir(ref.dir, n), SeedDir: seedDir, Seed: ref.seed}
 	start := time.Now()
 	if err := e.build(ctx, ref.cache, b); err != nil {
 		return fail(err)
@@ -385,12 +404,13 @@ func (e *Engine) reconcile(ref envRef) (envState, error) {
 
 // removeGone unlinks environments no source provides any more and retires
 // their slots; the slot dirs are left for gc. An environment whose owning
-// source failed to fetch is kept, since its absence proves nothing.
-func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]bool) ([]Result, error) {
+// source failed to fetch is kept, since its absence proves nothing. It also
+// returns the envs whose links it removed.
+func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]bool) ([]Result, []string, error) {
 	links := map[string][]string{}
 	entries, err := os.ReadDir(e.dataDir())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, ent := range entries {
 		if ent.IsDir() && ent.Name() != SeedEnv && !strings.HasPrefix(ent.Name(), ".") {
@@ -425,6 +445,7 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 		}
 	}
 	var results []Result
+	var unlinked []string
 	for name, ls := range links {
 		if _, ok := live[name]; ok {
 			continue
@@ -438,6 +459,9 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 			if err := e.remove(l); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				envErrs = append(envErrs, err)
 			}
+		}
+		if len(ls) > 0 && len(envErrs) == 0 {
+			unlinked = append(unlinked, name)
 		}
 		var st envState
 		if len(envErrs) == 0 {
@@ -454,7 +478,7 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 			results = append(results, Result{Env: name, Action: ActionRemoved})
 		}
 	}
-	return results, errors.Join(errs...)
+	return results, unlinked, errors.Join(errs...)
 }
 
 // ownedByFetched reports whether every slot of the environment in dir came
@@ -522,89 +546,6 @@ func (e *Engine) removeStaleTmp() []Result {
 		return nil
 	}
 	return []Result{{Env: "*", Action: ActionFailed, Err: errors.Join(errs...)}}
-}
-
-// gcFailed removes slot dirs that never got metadata (failed builds) and are
-// not a link target, then prunes their worktree entries from the caches.
-func (e *Engine) gcFailed(ctx context.Context) error {
-	targets := map[string]bool{}
-	var envDirs []string
-	addLinks := func(dir string) error {
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, ent := range entries {
-			if ent.Type()&fs.ModeSymlink == 0 {
-				continue
-			}
-			if t, err := os.Readlink(filepath.Join(dir, ent.Name())); err == nil {
-				targets[filepath.Clean(t)] = true
-			}
-		}
-		return nil
-	}
-	var errs []error
-	for _, b := range e.basedirs() {
-		if err := addLinks(b); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	for _, parent := range []string{e.dataDir(), filepath.Join(e.dataDir(), SeedEnv)} {
-		entries, err := os.ReadDir(parent)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = append(errs, err)
-		}
-		for _, ent := range entries {
-			if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") || (parent == e.dataDir() && ent.Name() == SeedEnv) {
-				continue
-			}
-			dir := filepath.Join(parent, ent.Name())
-			envDirs = append(envDirs, dir)
-			if parent != e.dataDir() {
-				if err := addLinks(dir); err != nil {
-					errs = append(errs, err)
-				}
-			}
-		}
-	}
-	for _, dir := range envDirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for _, ent := range entries {
-			n, isMeta, ok := slotNumber(ent.Name())
-			if !ok || isMeta || !ent.IsDir() {
-				continue
-			}
-			slot := slotDir(dir, n)
-			if _, err := os.Lstat(metaPath(dir, n)); targets[slot] || !errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err := os.RemoveAll(slot); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			e.log.Info("removed failed slot", "dir", slot)
-		}
-	}
-	e.mu.Lock()
-	caches := make([]*cache, 0, len(e.caches))
-	for _, c := range e.caches {
-		caches = append(caches, c)
-	}
-	e.mu.Unlock()
-	for _, c := range caches {
-		if err := c.pruneWorktrees(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
 }
 
 func (e *Engine) basedirs() []string {
