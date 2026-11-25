@@ -101,7 +101,11 @@ type fixture struct {
 
 func newFixture(t *testing.T, r *remote) *fixture {
 	t.Helper()
-	root := t.TempDir()
+	return newFixtureAt(t, r, t.TempDir())
+}
+
+func newFixtureAt(t *testing.T, r *remote, root string) *fixture {
+	t.Helper()
 	f := &fixture{t: t, remote: r, basedir: filepath.Join(root, "environments"), dataDir: filepath.Join(root, "data"), clock: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 	raw := "sources:\n  control:\n    remote: " + r.dir + "\n    basedir: " + f.basedir + "\ng10kng:\n  data_dir: " + f.dataDir + "\n  workers: 4\n"
 	cfg, err := config.Parse([]byte(raw))
@@ -152,11 +156,21 @@ func (f *fixture) slot(env string, n int) string { return slotDir(f.envDir(env),
 
 func (f *fixture) target(env string) string {
 	f.t.Helper()
-	target, err := os.Readlink(f.link(env))
+	return resolvedLink(f.t, f.link(env))
+}
+
+// resolvedLink returns the absolute path link names, failing on an absolute
+// target since links are written relative.
+func resolvedLink(t *testing.T, link string) string {
+	t.Helper()
+	raw, err := os.Readlink(link)
 	if err != nil {
-		f.t.Fatalf("readlink %s: %v", env, err)
+		t.Fatalf("readlink %s: %v", link, err)
 	}
-	return target
+	if filepath.IsAbs(raw) {
+		t.Errorf("%s -> %s is absolute", link, raw)
+	}
+	return absTarget(link, raw)
 }
 
 func (f *fixture) meta(dir string, n int) Metadata {

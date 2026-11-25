@@ -57,7 +57,7 @@ func TestHookPlaceholdersAndEnvironment(t *testing.T) {
 	r := newBranchedRemote(t)
 	f := newFixture(t, r)
 	out := t.TempDir()
-	script := `d="$1/$G10KNG_ENV"; mkdir -p "$d"; shift; pwd > "$d/cwd"; printf '%s\n' "$@" > "$d/args"; env | grep '^G10KNG_' | sort > "$d/env"; readlink "$G10KNG_ENVIRONMENTPATH/$G10KNG_ENV" > "$d/envpath"`
+	script := `d="$1/$G10KNG_ENV"; mkdir -p "$d"; shift; pwd > "$d/cwd"; printf '%s\n' "$@" > "$d/args"; env | grep '^G10KNG_' | sort > "$d/env"; readlink "$G10KNG_ENVIRONMENTPATH/$G10KNG_ENV" > "$d/envpath"; (cd "$G10KNG_ENVIRONMENTPATH/$G10KNG_ENV" && pwd -P) > "$d/envreal"`
 	f.cfg.G10kng.PostHooks = []config.Hook{shHook("probe", script, out,
 		"{{env}}", "{{branch}}", "{{sha}}", "{{slot}}", "{{slot_dir}}", "{{source}}", "x-{{env}}-{{slot}}-y", "{{environmentpath}}", "{{unknown}}")}
 	f.mustDeploy(f.engine(WithPostHooks()))
@@ -80,8 +80,11 @@ func TestHookPlaceholdersAndEnvironment(t *testing.T) {
 	if exists(envPath) {
 		t.Error("hook environmentpath not cleaned up")
 	}
-	if got := strings.TrimSpace(readFile(t, filepath.Join(d, "envpath"))); got != slot {
-		t.Errorf("environmentpath/<env> -> %s, want %s", got, slot)
+	if got, want := strings.TrimSpace(readFile(t, filepath.Join(d, "envpath"))), filepath.Join("..", "..", "benvin_foo_bar", "1"); got != want {
+		t.Errorf("environmentpath/<env> -> %s, want %s", got, want)
+	}
+	if got := strings.TrimSpace(readFile(t, filepath.Join(d, "envreal"))); got != slot {
+		t.Errorf("environmentpath/<env> resolves to %s, want %s", got, slot)
 	}
 	wantEnv := strings.Join([]string{
 		"G10KNG_BRANCH=benvin/foo-bar", "G10KNG_ENV=benvin_foo_bar", "G10KNG_ENVIRONMENTPATH=" + envPath,
