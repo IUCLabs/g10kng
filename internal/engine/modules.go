@@ -34,6 +34,8 @@ type ModuleRecord struct {
 	Source  string `yaml:"source"`
 	SHA     string `yaml:"sha,omitempty"`
 	Version string `yaml:"version,omitempty"`
+	// Store is the module store key the module links to; empty when inline.
+	Store string `yaml:"store,omitempty"`
 }
 
 // WithModules deploys the slot's Puppetfile modules as a build step, ordered
@@ -124,8 +126,8 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 		want[r.Path] = true
 	}
 	var gone []string
-	for p := range seed {
-		if !want[p] {
+	for p, r := range seed {
+		if !want[p] && r.Store == "" {
 			gone = append(gone, p)
 		}
 	}
@@ -140,6 +142,12 @@ func (e *Engine) deployModules(ctx context.Context, b *Build) error {
 	}
 	var todo []int
 	for i, r := range recs {
+		if r.Store != "" {
+			if !e.linkedTo(b.Dir, r) {
+				todo = append(todo, i)
+			}
+			continue
+		}
 		if old, ok := seed[r.Path]; ok && old == r {
 			if fi, err := os.Lstat(filepath.Join(b.Dir, r.Path)); err == nil && fi.IsDir() {
 				continue
@@ -251,6 +259,9 @@ func (e *Engine) resolveModules(ctx context.Context, pf *puppetfile.Puppetfile, 
 		rec, err := e.resolveModule(ctx, branch, m, m.Dir(pf.ModuleDir), prev)
 		if err != nil {
 			return &ModuleError{Name: m.Name, Line: m.Line, Err: err}
+		}
+		if e.storeMode() {
+			rec.Store = storeKey(rec)
 		}
 		recs[i] = rec
 		return nil
@@ -429,21 +440,13 @@ func (e *Engine) resolveForge(ctx context.Context, m puppetfile.Module, dir stri
 }
 
 func (e *Engine) materialise(ctx context.Context, slot string, m puppetfile.Module, rec ModuleRecord) error {
+	if rec.Store != "" {
+		return e.linkModule(slot, m, rec)
+	}
 	if err := removeModuleDir(slot, rec.Path); err != nil {
 		return err
 	}
-	dst := filepath.Join(slot, filepath.FromSlash(rec.Path))
-	if rec.Type == ModuleGit {
-		return e.cacheFor(m.Git).export(ctx, rec.SHA, dst)
-	}
-	client := e.forgeClient()
-	tarball, err := e.memo.do("tarball\x00"+rec.Name+"\x00"+rec.Version, func() (string, error) {
-		return client.Tarball(e.runCtx, rec.Name, rec.Version)
-	})
-	if err != nil {
-		return err
-	}
-	return forge.Extract(tarball, dst)
+	return e.fillModule(ctx, m, rec, filepath.Join(slot, filepath.FromSlash(rec.Path)))
 }
 
 // removeModuleDir unlinks a module tree from the slot. Files may be hardlinks

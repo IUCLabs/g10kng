@@ -542,6 +542,9 @@ func (e *Engine) removeStaleTmp() []Result {
 		}
 		e.log.Info("removed stale export dir", "path", p)
 	}
+	if err := e.cleanStoreLeftovers(); err != nil {
+		errs = append(errs, err)
+	}
 	if len(errs) == 0 {
 		return nil
 	}

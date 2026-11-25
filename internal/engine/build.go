@@ -41,7 +41,11 @@ func (e *Engine) build(ctx context.Context, c *cache, b *Build) error {
 		return err
 	}
 	if b.SeedDir != "" && e.cfg.G10kng.SeedMode != config.SeedModeCheckout {
-		if err := linkTree(ctx, b.SeedDir, b.Dir, e.fileSem, e.link); err != nil {
+		skip, err := e.seedStoreLinks(b)
+		if err != nil {
+			return fmt.Errorf("read seed modules: %w", err)
+		}
+		if err := linkTree(ctx, b.SeedDir, b.Dir, e.fileSem, e.link, skip); err != nil {
 			return fmt.Errorf("hardlink from seed: %w", err)
 		}
 		if err := copySeedIndex(b.SeedDir, b.Dir); err != nil {
@@ -81,10 +85,31 @@ func copySeedIndex(seedDir, dstDir string) error {
 	return os.WriteFile(filepath.Join(dst, "index"), data, 0o644)
 }
 
-// linkTree hardlinks every file under src (except its top-level .git) into
-// dst. Directories are created fresh so each slot owns its own dirents. sem
-// bounds file operations across every concurrent linkTree of a deploy.
-func linkTree(ctx context.Context, src, dst string, sem chan struct{}, link func(string, string) error) error {
+// seedStoreLinks returns the seed's module store links, which a slot never
+// copies: their relative targets only resolve at the seed's depth, and the
+// module step links every store module itself.
+func (e *Engine) seedStoreLinks(b *Build) (map[string]bool, error) {
+	if !e.modules {
+		return nil, nil
+	}
+	seed, err := e.seedModules(b)
+	if err != nil {
+		return nil, err
+	}
+	skip := map[string]bool{}
+	for p, r := range seed {
+		if r.Store != "" {
+			skip[filepath.FromSlash(p)] = true
+		}
+	}
+	return skip, nil
+}
+
+// linkTree hardlinks every file under src (except its top-level .git and the
+// paths in skip) into dst. Directories are created fresh so each slot owns
+// its own dirents. sem bounds file operations across every concurrent
+// linkTree of a deploy.
+func linkTree(ctx context.Context, src, dst string, sem chan struct{}, link func(string, string) error, skip map[string]bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
@@ -111,7 +136,7 @@ func linkTree(ctx context.Context, src, dst string, sem chan struct{}, link func
 		if rel == "." {
 			return nil
 		}
-		if rel == ".git" {
+		if rel == ".git" || skip[rel] {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

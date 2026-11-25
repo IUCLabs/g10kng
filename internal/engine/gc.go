@@ -51,6 +51,11 @@ func (e *Engine) gc(ctx context.Context) ([]Result, error) {
 			errs = append(errs, err)
 		}
 	}
+	storeRes, err := e.gcStore()
+	results = append(results, storeRes...)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	for _, c := range e.allCaches() {
 		if err := c.pruneWorktrees(ctx); err != nil {
 			errs = append(errs, err)

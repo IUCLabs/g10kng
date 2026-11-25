@@ -36,6 +36,7 @@ g10kng:
   retired_retention: 1h        # default; 0 also means default
   workers: 8                   # default; must be >= 1
   seed_mode: hardlink          # default; or checkout
+  module_mode: store           # default; or inline
   pre_hooks: []                # run before Puppetfile modules deploy
   post_hooks:                  # run after modules, before the swap
     - name: generate-types
@@ -53,6 +54,11 @@ g10kng:
 `seed_mode: hardlink` populates each slot by hardlinking the seed slot and
 rewriting only differing files; `checkout` does a full checkout of the target
 sha from the cache instead (the seed is still built and kept).
+
+`module_mode: store` builds each resolved module once into a shared,
+read-only store and links it into every slot that uses it; `inline` gives
+each slot its own module trees, hardlinked from the seed where unchanged.
+Switching mode rebuilds every environment on the next deploy.
 
 `cachedir` must be on the same volume as `data_dir` when `data_dir` is
 shared: each slot's `.git` file holds the absolute path of its cache.
@@ -92,6 +98,10 @@ process group, then SIGKILL 10s later. A failing hook fails the slot: no
 metadata, no swap, the old slot stays current; the last 64KiB of its output
 is logged.
 
+In `store` mode module dirs are read-only symlinks into the shared store:
+hooks must not write inside modules. `puppet generate types` writes
+`<env>/.resource_types`, outside every module, so it is unaffected.
+
 Hooks must only create new files (unlink and create, never write in place):
 slots share inodes with the seed slot, so an in-place edit would corrupt the
 seed and sibling slots. `puppet generate types` is safe as long as
@@ -105,7 +115,11 @@ removes slots no link points at that either have no metadata (failed builds)
 or were retired more than `retired_retention` ago; links are re-read before
 each removal. A slot dir is renamed aside before it is deleted and its
 metadata removed last, so a crash mid-gc never leaves a half-deleted slot
-that could be restored; the next gc finishes the job. Caches get
+that could be restored; the next gc finishes the job. A module store entry
+is removed once no slot metadata (current or retired, seed included) and no
+metadata-less slot links it, and it was created more than
+`retired_retention` ago; references are re-read right before removal and the
+entry is renamed to `.gc-<key>` first. Caches get
 `git worktree prune`. Env dirs and their `.last-slot` are never removed, so a
 recreated branch never reuses a slot number.
 
@@ -145,9 +159,13 @@ latest release when new. Tarball entries escaping the module, symlinks
 resolving outside it (through earlier links too), absolute paths and device
 files are rejected.
 
-Every slot records its resolved modules in its metadata. A module resolving
-the same as in the seed stays hardlinked; changed and new ones are unlinked
-and deployed fresh, removed ones deleted. Each module remote and release is
+Every slot records its resolved modules, and in `store` mode each module's
+store key, in its metadata. In `store` mode every module path is a relative
+symlink to its store entry (parent dirs such as `external_modules/` are real
+dirs in the slot); the seed's links are never copied, each slot links its own
+modules. In `inline` mode a module resolving the same as in the seed stays
+hardlinked; changed and new ones are unlinked and deployed fresh, removed
+ones deleted. Each module remote and release is
 fetched at most once per run. An environment whose control sha is unchanged
 is still rebuilt when a module branch, tag or `:latest` release moved.
 
@@ -159,6 +177,9 @@ is still rebuilt when a module branch, tag or `:latest` release moved.
   .lock                                     flock, one run per data_dir
   .cache/                                   bare git repos per source/module
   .hooks/                                   per-hook environmentpath, temporary
+  .modules/<name>/<key>/                    module store entry, read-only
+  .modules/<name>/.tmp-<key>-*/             entry being built
+  .modules/<name>/.gc-<key>/                entry being deleted by gc
   seed/<source>/<N>/                        pristine default branch, no hooks
   seed/<source>/current -> <N>              seed's current slot, never in basedir
   <env>/<N>/                                slot (worktree + modules)
@@ -176,6 +197,15 @@ A branch deleted on the remote has its symlink removed and its slots retired;
 a source that fails to fetch, has no branches or no default branch removes
 nothing.
 The env name `seed` is reserved.
+
+A store key is `<type>-<hash>-<suffix>` under the module's sanitised name:
+the hash is the first 16 hex digits of the sha256 of type, credential-free
+source (git remote or Forge host), name and resolved sha or version; the
+suffix (12 chars of the sha, or the version) is only for humans. An entry is
+built into a `.tmp-` dir, made read-only (no write bits on files or dirs),
+synced and renamed into place, so it is complete or absent; each entry is
+built at most once per run and never changes afterwards. Read-only bits do
+not stop root, so nothing running as root may write through a module link.
 
 ## Development
 
