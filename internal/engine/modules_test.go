@@ -649,8 +649,14 @@ func TestSeededSlotRecreatesModuleSiblingsInPathOrder(t *testing.T) {
 				f.mustDeploy(e)
 
 				var created []string
-				e.symlink = func(oldname, newname string) error { created = append(created, newname); return os.Symlink(oldname, newname) }
-				e.rename = func(oldpath, newpath string) error { created = append(created, newpath); return os.Rename(oldpath, newpath) }
+				e.symlink = func(oldname, newname string) error {
+					created = append(created, newname)
+					return os.Symlink(oldname, newname)
+				}
+				e.rename = func(oldpath, newpath string) error {
+					created = append(created, newpath)
+					return os.Rename(oldpath, newpath)
+				}
 				f.branch("benvin/foo-bar", tc.branchPF)
 				f.mustDeploy(e)
 
