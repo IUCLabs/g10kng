@@ -82,6 +82,53 @@ Environment names are the branch with every non-word character replaced by `_`
 (`benvin/foo-bar` -> `benvin_foo_bar`), prefixed with `<prefix>_` when the
 source sets `prefix` (`true` uses the source name).
 
+## Git credentials
+
+`g10kng.credentials` supplies HTTP credentials for control repo sources and
+Puppetfile git modules whose remote URL falls under `match`: scheme and
+host:port must be equal, and the `match` path is a directory prefix, so
+`https://github.com/IUCLabs` covers `https://github.com/IUCLabs/r.git` but
+not `https://github.com/IUCLabsEvil/r.git`. The longest matching path wins.
+`match` and `api_url` must be https (http only to a loopback host).
+Remotes whose path holds an encoded `/` or a backslash match no rule.
+A password embedded in a remote URL takes precedence over any rule; a
+username alone is dropped and the matching rule applies. Credentials reach
+git as an `Authorization` header through the environment, never on argv, on
+disk, in metadata or in logs.
+
+Credentialed fetches do not follow HTTP redirects, so a credentialed remote
+must use its canonical URL: when a repository is renamed or moved, update
+its URL in the Puppetfile or r10k sources.
+
+```yaml
+g10kng:
+  credentials:
+    - match: https://github.com/IUCLabs/
+      github_app:
+        app_id: 123456
+        installation_id: 7890123        # optional; else looked up per repo
+        private_key_file: /etc/puppetlabs/r10k/github-app.pem
+        api_url: https://api.github.com # default; GHES: https://<host>/api/v3
+    - match: https://git.example.com/
+      credential_helper: ["/usr/bin/some-helper"]
+```
+
+`github_app` signs a JWT with the App key (PKCS#1 or PKCS#8 PEM, re-read on
+every mint) and exchanges it for an installation token, cached in memory
+and renewed 5 minutes before expiry. Tokens are requested with
+`contents: read` only; a looked-up installation the mint reports as gone
+is looked up once more. `credential_helper` is run with `get` per fetch,
+speaking git's credential-helper protocol (`protocol`, `host`, `path` on
+stdin; `username`, `password` on stdout); remotes whose host or path holds
+a newline or NUL are refused.
+
+To set up a GitHub App: create it with only the **Contents: read**
+repository permission and no webhook, install it on the org with access to
+the control repo and module repos, then generate a private key. On VMs,
+manage the key as a Puppet file (`0400`, owned by the user running
+g10kng); in Kubernetes, mount it from a Secret and point
+`private_key_file` at the mount.
+
 ## Hooks
 
 `pre_hooks` run after the checkout and before Puppetfile modules deploy,
