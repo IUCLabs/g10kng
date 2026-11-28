@@ -91,10 +91,34 @@ func (e *Engine) envDirs() ([]string, error) {
 	return dirs, errors.Join(errs...)
 }
 
-// linkTargets maps every slot a basedir or seed link points at; it is read
-// afresh before each removal so a link changed since gc started is honoured.
-func (e *Engine) linkTargets() (map[string]bool, error) {
-	targets := map[string]bool{}
+// linkSet holds every slot a basedir or seed link points at, by resolved path
+// and by identity, so a slot reached through a symlinked or remounted dir
+// still matches.
+type linkSet struct {
+	paths map[string]bool
+	infos []fs.FileInfo
+}
+
+func (s linkSet) has(slot string) bool {
+	if s.paths[filepath.Clean(slot)] {
+		return true
+	}
+	fi, err := os.Stat(slot)
+	if err != nil {
+		return false
+	}
+	for _, t := range s.infos {
+		if os.SameFile(fi, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// linkTargets is read afresh before each removal so a link changed since gc
+// started is honoured.
+func (e *Engine) linkTargets() (linkSet, error) {
+	targets := linkSet{paths: map[string]bool{}}
 	dirs := e.basedirs()
 	for _, src := range e.cfg.Sources {
 		dirs = append(dirs, e.seedRef(src).dir)
@@ -121,14 +145,15 @@ func (e *Engine) linkTargets() (map[string]bool, error) {
 			if ent.Type()&fs.ModeSymlink == 0 {
 				continue
 			}
-			t, err := os.Readlink(filepath.Join(dir, ent.Name()))
+			link := filepath.Join(dir, ent.Name())
+			raw, err := os.Readlink(link)
 			if err != nil {
 				continue
 			}
-			if !filepath.IsAbs(t) {
-				t = filepath.Join(dir, t)
+			targets.paths[absTarget(link, raw)] = true
+			if fi, err := os.Stat(link); err == nil {
+				targets.infos = append(targets.infos, fi)
 			}
-			targets[filepath.Clean(t)] = true
 		}
 	}
 	return targets, errors.Join(errs...)
@@ -181,7 +206,7 @@ func (e *Engine) gcEnv(dir string) ([]Result, error) {
 			errs = append(errs, err)
 			continue
 		}
-		if targets[slot] {
+		if targets.has(slot) {
 			continue
 		}
 		if err := e.removeSlot(dir, n); err != nil {

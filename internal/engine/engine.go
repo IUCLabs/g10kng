@@ -534,9 +534,19 @@ func (s envState) reusable(dir, sha string) int {
 func (e *Engine) reconcile(ref envRef, logDrift bool) (envState, error) {
 	var st envState
 	var err error
-	st.current, st.target, err = readCurrent(ref.link, ref.dir)
+	var raw string
+	st.current, st.target, raw, err = readCurrentRaw(ref.link, ref.dir)
 	if err != nil {
 		return st, err
+	}
+	if st.current > 0 && filepath.IsAbs(raw) {
+		slot := slotDir(ref.dir, st.current)
+		if rel := relTarget(ref.link, slot); rel != raw {
+			if err := swapLink(ref.link, slot); err != nil {
+				return st, err
+			}
+			e.log.Info("relinked relative", "env", ref.name, "slot", st.current, "target", rel)
+		}
 	}
 	if st.metas, err = loadMetas(ref.dir); err != nil {
 		return st, err
@@ -592,14 +602,14 @@ func (e *Engine) removeGone(live map[string][]envRef, failedSources map[string]b
 				continue
 			}
 			link := filepath.Join(basedir, ent.Name())
-			target, err := os.Readlink(link)
+			raw, err := os.Readlink(link)
 			if err != nil {
 				if !errors.Is(err, fs.ErrNotExist) {
 					errs = append(errs, err)
 				}
 				continue
 			}
-			if filepath.Dir(target) == filepath.Join(e.dataDir(), ent.Name()) {
+			if sameDir(linkTargetDir(link, raw), filepath.Join(e.dataDir(), ent.Name())) {
 				links[ent.Name()] = append(links[ent.Name()], link)
 			}
 		}

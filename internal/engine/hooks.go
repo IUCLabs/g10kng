@@ -97,7 +97,8 @@ func (e *Engine) hookEnvironmentPath(b *Build) (string, func(), error) {
 		cleanup()
 		return "", nil, err
 	}
-	if err := os.Symlink(b.Dir, filepath.Join(dir, b.Env)); err != nil {
+	link := filepath.Join(dir, b.Env)
+	if err := os.Symlink(relTarget(link, b.Dir), link); err != nil {
 		cleanup()
 		return "", nil, err
 	}

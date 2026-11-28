@@ -218,7 +218,7 @@ func TestSeedAdvancesFromPreviousSeed(t *testing.T) {
 	if !sameInode(t, filepath.Join(seed2, "data/common.yaml"), filepath.Join(f.slot("main", 2), "data/common.yaml")) {
 		t.Error("env not seeded from the refreshed seed")
 	}
-	if target, _ := os.Readlink(filepath.Join(f.seedDir(), "current")); target != seed2 {
+	if target, _ := os.Readlink(filepath.Join(f.seedDir(), "current")); target != "2" || seed2 != slotDir(f.seedDir(), 2) {
 		t.Errorf("seed current = %s", target)
 	}
 	f.assertClean(seed2)
