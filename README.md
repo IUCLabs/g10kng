@@ -19,6 +19,44 @@ g10kng gc                remove expired retired slots and failed builds
 
 `--config` defaults to `/etc/puppetlabs/r10k/r10k.yaml`.
 
+## Output
+
+Logs go to stderr, the results table to stdout. Global flags:
+
+| flag | effect |
+|---|---|
+| `--log-format text\|json` | log encoding (default `text`) |
+| `-v`, `--verbose` | debug detail: fetches, module builds, every hook, full shas |
+| `-q`, `--quiet` | warnings and errors only; no `deploy`/`gc` table |
+
+A deploy where one environment's post hook fails (timestamps trimmed):
+
+```
+level=INFO msg="deploy started" sources=puppet envs=3 workers=8 module_mode=store seed_mode=hardlink
+level=INFO msg="seed updated" source=puppet slot=2 prev=1 sha=cb9903b60828 took=1.15s modules_changed=1 modules=puppetlabs-stdlib@9.7.0
+level=ERROR msg="hook failed" env=broken slot=2 hook=generate-types took=10ms err="exit status 1"
+  | Error: Could not autoload puppet/type/widget
+  |   in site/profile/lib/puppet/type/widget.rb:12
+level=ERROR msg="deploy failed" env=broken slot=2 sha=4ec1982a8215 err="post hook generate-types: exit status 1"
+level=INFO msg=deployed env=production slot=2 prev=1 sha=cb9903b60828 took=357ms modules_changed=1 modules=puppetlabs-stdlib@9.7.0
+level=INFO msg="collected slot" env=broken slot=2 reason="failed build"
+level=INFO msg="deploy finished" deployed=1 restored=0 unchanged=1 failed=1 removed=0 collected=1 took=1.664s
+ENV          ACTION     SLOT  SHA
+broken       failed     2     4ec1982a8215
+feature      unchanged  1     13454f024ee4
+production   deployed   2     cb9903b60828
+seed/puppet  deployed   2     cb9903b60828
+g10kng: 1 of 3 environments failed: broken
+```
+
+`prev` is the slot the swap retired. `modules_changed` counts Puppetfile
+modules added, changed or removed (`-name`) against it, listing at most five.
+Unchanged environments and successful hooks log only at debug; a hook running
+over 30s logs at info. A failing hook's output tail follows its error line
+prefixed `  | `, or is the `output` field in JSON. Shas are 12 characters
+everywhere except debug. `gc` prints `TYPE NAME SLOT SHA` rows of type `slot`
+or `module` (a store key).
+
 ## Configuration
 
 Standard r10k keys (`cachedir`, `sources.<name>.remote|basedir|prefix`,

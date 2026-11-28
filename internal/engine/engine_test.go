@@ -272,7 +272,7 @@ func TestCrashBetweenMetadataAndSwap(t *testing.T) {
 	}
 
 	f.clock = f.clock.Add(time.Minute)
-	st, err := e.reconcile(envRef{name: "benvin_foo_bar", dir: f.envDir("benvin_foo_bar"), link: f.link("benvin_foo_bar")})
+	st, err := e.reconcile(envRef{name: "benvin_foo_bar", dir: f.envDir("benvin_foo_bar"), link: f.link("benvin_foo_bar")}, true)
 	if err != nil {
 		t.Fatal(err)
 	}

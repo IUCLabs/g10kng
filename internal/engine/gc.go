@@ -25,7 +25,16 @@ func (e *Engine) GC(ctx context.Context) ([]Result, error) {
 		return nil, err
 	}
 	defer unlock()
-	return e.gc(ctx)
+	start := time.Now()
+	results, err := e.gc(ctx)
+	slots := 0
+	for _, r := range results {
+		if r.Kind == KindSlot {
+			slots++
+		}
+	}
+	e.log.Info("gc finished", "slots", slots, "modules", len(results)-slots, "took", e.elapsed(start))
+	return results, err
 }
 
 // gc runs under the deploy lock. A slot is removed when no link targets it and
@@ -204,7 +213,7 @@ func (e *Engine) gcEnv(dir string) ([]Result, error) {
 			errs = append(errs, fmt.Errorf("remove slot %s: %w", slot, err))
 			continue
 		}
-		res := Result{Env: name, Action: ActionCollected, Slot: n}
+		res := Result{Env: name, Action: ActionCollected, Slot: n, Kind: KindSlot}
 		if m != nil {
 			if err := os.Remove(metaPath(dir, n)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				errs = append(errs, err)
@@ -212,7 +221,11 @@ func (e *Engine) gcEnv(dir string) ([]Result, error) {
 			}
 			res.SHA = m.SHA
 		}
-		e.log.Info("removed slot", "env", name, "slot", n, "reason", reason)
+		attrs := []any{"env", name, "slot", n}
+		if res.SHA != "" {
+			attrs = append(attrs, "sha", ShortSHA(res.SHA))
+		}
+		e.log.Info("collected slot", append(attrs, "reason", reason)...)
 		results = append(results, res)
 	}
 	return results, errors.Join(errs...)

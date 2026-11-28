@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
 	"github.com/IUCLabs/g10kng/internal/forge"
@@ -58,7 +59,10 @@ func (e *Engine) fillModule(ctx context.Context, m puppetfile.Module, rec Module
 	}
 	client := e.forgeClient()
 	tarball, err := e.memo.do("tarball\x00"+rec.Name+"\x00"+rec.Version, func() (string, error) {
-		return client.Tarball(e.runCtx, rec.Name, rec.Version)
+		start := time.Now()
+		t, err := client.Tarball(e.runCtx, rec.Name, rec.Version)
+		e.log.Debug("fetched forge release", "module", rec.Name, "version", rec.Version, "took", e.elapsed(start), errAttr(err))
+		return t, err
 	})
 	if err != nil {
 		return err
@@ -94,6 +98,7 @@ func (e *Engine) buildEntry(ctx context.Context, key string, fill func(context.C
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		return "", err
 	}
+	start := time.Now()
 	if err := fill(ctx, tmp); err != nil {
 		return "", err
 	}
@@ -114,6 +119,7 @@ func (e *Engine) buildEntry(ctx context.Context, key string, fill func(context.C
 		return "", err
 	}
 	placed = true
+	e.log.Debug("built module store entry", "entry", key, "took", e.elapsed(start))
 	return final, syncDir(parent)
 }
 
@@ -319,8 +325,8 @@ func (e *Engine) gcStore() ([]Result, error) {
 			errs = append(errs, fmt.Errorf("remove store entry %s: %w", key, err))
 			continue
 		}
-		e.log.Info("removed module store entry", "entry", key)
-		results = append(results, Result{Env: storeDirName + "/" + key, Action: ActionCollected})
+		e.log.Info("collected module", "entry", key)
+		results = append(results, Result{Env: key, Action: ActionCollected, Kind: KindModule})
 	}
 	for _, n := range names {
 		_ = os.Remove(filepath.Join(e.storeDir(), n.Name()))

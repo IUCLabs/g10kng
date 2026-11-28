@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
 	"github.com/IUCLabs/g10kng/internal/forge"
@@ -357,7 +358,12 @@ func (e *Engine) resolveModule(ctx context.Context, branch string, m puppetfile.
 		return e.resolveForge(ctx, m, dir, seed)
 	}
 	c := e.cacheFor(m.Git)
-	defaultBranch, err := e.memo.do("git\x00"+c.dir, func() (string, error) { return c.syncModule(e.runCtx) })
+	defaultBranch, err := e.memo.do("git\x00"+c.dir, func() (string, error) {
+		start := time.Now()
+		b, err := c.syncModule(e.runCtx)
+		e.log.Debug("fetched module remote", "remote", redactURL(m.Git), "took", e.elapsed(start), errAttr(err))
+		return b, err
+	})
 	if err != nil {
 		return ModuleRecord{}, err
 	}
@@ -433,7 +439,12 @@ func (e *Engine) resolveForge(ctx context.Context, m puppetfile.Module, dir stri
 		rec.Version = puppetfile.VersionLatest
 	}
 	if rec.Version == puppetfile.VersionLatest {
-		v, err := e.memo.do("latest\x00"+rec.Name, func() (string, error) { return client.Latest(e.runCtx, rec.Name) })
+		v, err := e.memo.do("latest\x00"+rec.Name, func() (string, error) {
+			start := time.Now()
+			v, err := client.Latest(e.runCtx, rec.Name)
+			e.log.Debug("resolved forge latest", "module", rec.Name, "version", v, "took", e.elapsed(start), errAttr(err))
+			return v, err
+		})
 		if err != nil {
 			return rec, err
 		}
