@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/IUCLabs/g10kng/internal/gitauth"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -68,6 +70,21 @@ type G10kng struct {
 	PreHooks          []Hook            `yaml:"pre_hooks"`
 	PostHooks         []Hook            `yaml:"post_hooks"`
 	PuppetserverFlush PuppetserverFlush `yaml:"puppetserver_flush"`
+	Credentials       []Credential      `yaml:"credentials"`
+}
+
+// Credential supplies HTTP credentials for remotes whose URL starts with Match.
+type Credential struct {
+	Match            string     `yaml:"match"`
+	GitHubApp        *GitHubApp `yaml:"github_app"`
+	CredentialHelper []string   `yaml:"credential_helper"`
+}
+
+type GitHubApp struct {
+	AppID          int64  `yaml:"app_id"`
+	InstallationID int64  `yaml:"installation_id"`
+	PrivateKeyFile string `yaml:"private_key_file"`
+	APIURL         string `yaml:"api_url"`
 }
 
 // HookVars are the {{name}} placeholders expanded in hook commands, each also
@@ -225,6 +242,8 @@ func decodeStrict(n *yaml.Node, out *G10kng) error {
 // in the g10kng block fail loudly instead of silently using defaults.
 func checkKnownKeys(n *yaml.Node, t reflect.Type) error {
 	switch {
+	case t.Kind() == reflect.Pointer:
+		return checkKnownKeys(n, t.Elem())
 	case t.Kind() == reflect.Slice && n.Kind == yaml.SequenceNode:
 		for _, c := range n.Content {
 			if err := checkKnownKeys(c, t.Elem()); err != nil {
@@ -292,6 +311,11 @@ func (c *Config) applyDefaults() {
 			if hooks[i].Timeout == 0 {
 				hooks[i].Timeout = DefaultHookTimeout
 			}
+		}
+	}
+	for _, c := range g.Credentials {
+		if c.GitHubApp != nil && c.GitHubApp.APIURL == "" {
+			c.GitHubApp.APIURL = gitauth.DefaultAPIURL
 		}
 	}
 	if g.PuppetserverFlush.URL == "" {
@@ -394,6 +418,7 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("g10kng.puppetserver_flush.url must be https, got %q", f.URL))
 		}
 	}
+	errs = append(errs, validateCredentials(g.Credentials)...)
 	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	return errors.Join(errs...)
 }
@@ -407,4 +432,73 @@ func isWithin(dir, parent string) bool {
 		parent += string(filepath.Separator)
 	}
 	return strings.HasPrefix(dir, parent)
+}
+
+func validateCredentials(creds []Credential) []error {
+	var errs []error
+	seen := map[string]bool{}
+	for i, c := range creds {
+		where := fmt.Sprintf("g10kng.credentials[%d]", i)
+		if c.Match == "" {
+			errs = append(errs, fmt.Errorf("%s.match is required", where))
+		} else if !isHTTPURL(c.Match) {
+			errs = append(errs, fmt.Errorf("%s.match must be an http(s) URL prefix without credentials, got %q", where, c.Match))
+		} else if seen[c.Match] {
+			errs = append(errs, fmt.Errorf("%s: duplicate match %q", where, c.Match))
+		}
+		seen[c.Match] = true
+		switch {
+		case c.GitHubApp != nil && len(c.CredentialHelper) > 0:
+			errs = append(errs, fmt.Errorf("%s: github_app and credential_helper are mutually exclusive", where))
+		case c.GitHubApp == nil && len(c.CredentialHelper) == 0:
+			errs = append(errs, fmt.Errorf("%s: one of github_app or credential_helper is required", where))
+		case len(c.CredentialHelper) > 0 && c.CredentialHelper[0] == "":
+			errs = append(errs, fmt.Errorf("%s.credential_helper: command is empty", where))
+		case c.GitHubApp != nil:
+			errs = append(errs, validateGitHubApp(where+".github_app", c.GitHubApp)...)
+		}
+	}
+	return errs
+}
+
+func validateGitHubApp(where string, a *GitHubApp) []error {
+	var errs []error
+	if a.AppID <= 0 {
+		errs = append(errs, fmt.Errorf("%s.app_id is required", where))
+	}
+	if a.InstallationID < 0 {
+		errs = append(errs, fmt.Errorf("%s.installation_id must not be negative, got %d", where, a.InstallationID))
+	}
+	if a.APIURL != "" && !isHTTPURL(a.APIURL) {
+		errs = append(errs, fmt.Errorf("%s.api_url must be an http(s) URL, got %q", where, a.APIURL))
+	}
+	if a.PrivateKeyFile == "" {
+		return append(errs, fmt.Errorf("%s.private_key_file is required", where))
+	}
+	data, err := os.ReadFile(a.PrivateKeyFile)
+	if err != nil {
+		return append(errs, fmt.Errorf("%s.private_key_file: %w", where, err))
+	}
+	if _, err := gitauth.ParsePrivateKey(data); err != nil {
+		errs = append(errs, fmt.Errorf("%s.private_key_file %s: %w", where, a.PrivateKeyFile, err))
+	}
+	return errs
+}
+
+func isHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
+}
+
+// GitAuthRules converts the credentials block for gitauth.New.
+func (c *Config) GitAuthRules() []gitauth.Rule {
+	var rules []gitauth.Rule
+	for _, cr := range c.G10kng.Credentials {
+		r := gitauth.Rule{Match: cr.Match, Helper: cr.CredentialHelper}
+		if a := cr.GitHubApp; a != nil {
+			r.App = &gitauth.App{AppID: a.AppID, InstallationID: a.InstallationID, PrivateKeyFile: a.PrivateKeyFile, APIURL: a.APIURL}
+		}
+		rules = append(rules, r)
+	}
+	return rules
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/IUCLabs/g10kng/internal/gitauth"
 )
 
 // fakeGit puts a script named git first on PATH.
@@ -144,5 +146,74 @@ func TestCacheDirDropsCredentials(t *testing.T) {
 	b := cacheDir("/c", "https://git.example.com/puppet.git")
 	if a != b || strings.Contains(a, "s3cret") {
 		t.Errorf("cacheDir = %q, want %q", a, b)
+	}
+}
+
+func credentialHelper(t *testing.T, password string) (helper, calls string) {
+	t.Helper()
+	dir := t.TempDir()
+	calls = filepath.Join(dir, "calls")
+	helper = filepath.Join(dir, "helper")
+	body := "#!/bin/sh\necho call >> " + calls + "\necho username=bot\necho password=" + password + "\n"
+	if err := os.WriteFile(helper, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return helper, calls
+}
+
+func TestGitErrorRedactsMatchedCredentials(t *testing.T) {
+	helper, _ := credentialHelper(t, "tok3n")
+	fakeGit(t, `env | grep GIT_CONFIG_VALUE >&2
+echo "fatal: token tok3n rejected" >&2
+exit 128
+`)
+	c := &cache{
+		dir:    filepath.Join(t.TempDir(), "c.git"),
+		remote: "https://git.example.com/team/r.git",
+		auth:   gitauth.New([]gitauth.Rule{{Match: "https://git.example.com/", Helper: []string{helper}}}),
+	}
+	_, err := c.gitRemote(context.Background(), "ls-remote", "origin")
+	if err == nil {
+		t.Fatal("failing git succeeded")
+	}
+	b64 := base64.StdEncoding.EncodeToString([]byte("bot:tok3n"))
+	if msg := err.Error(); strings.Contains(msg, "tok3n") || strings.Contains(msg, b64) || !strings.Contains(msg, "<redacted>") {
+		t.Errorf("error leaks credentials or redacts nothing: %v", err)
+	}
+}
+
+func TestRemoteConfigFromCredentialsRule(t *testing.T) {
+	helper, calls := credentialHelper(t, "tok3n")
+	auth := gitauth.New([]gitauth.Rule{{Match: "https://git.example.com/", Helper: []string{helper}}})
+	ctx := context.Background()
+
+	c := &cache{remote: "https://git.example.com/team/r.git", auth: auth}
+	cfg, _, err := c.remoteConfig(ctx)
+	want := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("bot:tok3n"))
+	if err != nil || len(cfg) != 2 || cfg[0][1] != c.remote || cfg[1] != [2]string{"http.extraHeader", want} {
+		t.Fatalf("rule remote: cfg = %q err = %v", cfg, err)
+	}
+
+	c = &cache{remote: "https://u:embedded@git.example.com/team/r.git", auth: auth}
+	cfg, _, err = c.remoteConfig(ctx)
+	want = "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("u:embedded"))
+	if err != nil || len(cfg) != 2 || cfg[1][1] != want {
+		t.Fatalf("embedded remote: cfg = %q err = %v", cfg, err)
+	}
+	if n := strings.Count(readFile(t, calls), "call"); n != 1 {
+		t.Errorf("helper ran %d times, want once: URL credentials must win over a rule", n)
+	}
+}
+
+func TestCredentialsErrorFailsFetch(t *testing.T) {
+	isolateGit(t)
+	c := &cache{
+		dir:    filepath.Join(t.TempDir(), "c.git"),
+		remote: "https://git.example.com/team/r.git",
+		auth:   gitauth.New([]gitauth.Rule{{Match: "https://git.example.com/", Helper: []string{"/nonexistent/helper"}}}),
+	}
+	_, err := c.sync(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "credentials for https://git.example.com/team/r.git: credential helper") {
+		t.Errorf("err = %v", err)
 	}
 }
