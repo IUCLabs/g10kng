@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
+	"github.com/IUCLabs/g10kng/internal/gitauth"
 )
 
 const SeedEnv = "seed"
@@ -74,6 +75,7 @@ type Engine struct {
 	modules    bool
 	noGC       bool
 	flusher    flusher
+	auth       *gitauth.Provider
 
 	mu     sync.Mutex
 	caches map[string]*cache
@@ -109,6 +111,7 @@ func New(cfg *config.Config, opts ...Option) *Engine {
 		http:      &http.Client{Timeout: httpTimeout},
 		memo:      newMemo(),
 		runCtx:    context.Background(),
+		auth:      gitauth.New(cfg.GitAuthRules()),
 	}
 	for _, o := range opts {
 		o(e)
@@ -142,7 +145,7 @@ func (e *Engine) cacheFor(remote string) *cache {
 	dir := cacheDir(e.cfg.CacheDir, remote)
 	c, ok := e.caches[dir]
 	if !ok {
-		c = &cache{dir: dir, remote: remote}
+		c = &cache{dir: dir, remote: remote, auth: e.auth}
 		e.caches[dir] = c
 	}
 	return c

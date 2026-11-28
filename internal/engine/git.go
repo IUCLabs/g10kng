@@ -11,12 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/IUCLabs/g10kng/internal/config"
+	"github.com/IUCLabs/g10kng/internal/gitauth"
 )
 
 // Repository-location variables would redirect every git call away from the
@@ -60,16 +62,16 @@ func gitEnv(config [][2]string) []string {
 var gitWaitDelay = 10 * time.Second
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	return execGit(ctx, dir, "", nil, args...)
+	return execGit(ctx, dir, nil, nil, args...)
 }
 
-// execGit replaces secret in git's stderr so a remote URL carrying
-// credentials never reaches an error message.
-func execGit(ctx context.Context, dir, secret string, config [][2]string, args ...string) (string, error) {
-	return execGitEnv(ctx, dir, secret, config, nil, args...)
+// execGit replaces secrets in git's stderr so a remote URL or token never
+// reaches an error message.
+func execGit(ctx context.Context, dir string, secrets []string, config [][2]string, args ...string) (string, error) {
+	return execGitEnv(ctx, dir, secrets, config, nil, args...)
 }
 
-func execGitEnv(ctx context.Context, dir, secret string, config [][2]string, env []string, args ...string) (string, error) {
+func execGitEnv(ctx context.Context, dir string, secrets []string, config [][2]string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(gitEnv(config), env...)
@@ -80,8 +82,10 @@ func execGitEnv(ctx context.Context, dir, secret string, config [][2]string, env
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := stderr.String()
-		if secret != "" {
-			msg = strings.ReplaceAll(msg, secret, "<remote>")
+		for _, secret := range secrets {
+			if secret != "" {
+				msg = strings.ReplaceAll(msg, secret, "<redacted>")
+			}
 		}
 		return "", fmt.Errorf("git %s: %w: %s", gitSubcommand(args), err, strings.TrimSpace(msg))
 	}
@@ -104,6 +108,7 @@ func gitSubcommand(args []string) string {
 type cache struct {
 	dir    string
 	remote string
+	auth   *gitauth.Provider
 	mu     sync.Mutex
 }
 
@@ -127,27 +132,90 @@ func cacheDir(cachedir, remote string) string {
 }
 
 func (c *cache) git(ctx context.Context, args ...string) (string, error) {
-	return execGit(ctx, "", c.remote, nil, append([]string{"--git-dir=" + c.dir}, args...)...)
+	return execGit(ctx, "", []string{c.remote}, nil, append([]string{"--git-dir=" + c.dir}, args...)...)
 }
 
-// gitRemote runs a command that talks to origin. HTTP credentials move from
-// the URL into a header because git hands the URL to its remote helper on argv.
+// gitRemote runs a command that talks to origin. HTTP credentials go in a
+// header because git hands the URL to its remote helper on argv.
 func (c *cache) gitRemote(ctx context.Context, args ...string) (string, error) {
-	return execGit(ctx, "", c.remote, remoteConfig(c.remote), append([]string{"--git-dir=" + c.dir}, args...)...)
+	cfg, secrets, err := c.remoteConfig(ctx)
+	if err != nil {
+		return "", err
+	}
+	out, err := execGit(ctx, "", secrets, cfg, append([]string{"--git-dir=" + c.dir}, args...)...)
+	if err != nil && len(cfg) > 1 && redirectStatus.MatchString(err.Error()) {
+		return "", fmt.Errorf("%w (remote redirected; credentials are not sent across redirects, use the canonical URL)", err)
+	}
+	return out, err
 }
 
+var redirectStatus = regexp.MustCompile(`returned error: 3\d\d\b`)
+
+// remoteConfig prefers a password embedded in the URL and otherwise asks the
+// configured credentials rules; it returns the values to redact from errors.
+func (c *cache) remoteConfig(ctx context.Context) ([][2]string, []string, error) {
+	cfg := remoteConfig(c.remote)
+	secrets := []string{c.remote}
+	if len(cfg) > 1 {
+		u, _ := url.Parse(c.remote)
+		pass, _ := u.User.Password()
+		_, rawPass, _ := strings.Cut(u.User.String(), ":")
+		return cfg, append(secrets, append(authSecrets(u.User.Username(), pass), rawPass)...), nil
+	}
+	user, pass, ok, err := c.auth.Credentials(ctx, c.remote)
+	if err != nil {
+		return nil, nil, fmt.Errorf("credentials for %s: %w", redactURL(c.remote), err)
+	}
+	if !ok {
+		return cfg, secrets, nil
+	}
+	return credentialConfig(stripUser(c.remote), basicAuthHeader(user, pass)), append(secrets, authSecrets(user, pass)...), nil
+}
+
+// credentialConfig disables redirects because git sends http.extraHeader to
+// whatever host a redirect names.
+func credentialConfig(remote, header string) [][2]string {
+	return [][2]string{
+		{"remote.origin.url", remote},
+		{"http.extraHeader", header},
+		{"http.followRedirects", "false"},
+	}
+}
+
+// authSecrets are the forms a Basic credential can take in git's stderr: the
+// header, its bare base64 value and the password.
+func authSecrets(user, pass string) []string {
+	b64 := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	return []string{"Authorization: Basic " + b64, b64, pass}
+}
+
+// remoteConfig moves a password embedded in an http(s) URL into a header; a
+// username alone is left for a credentials rule.
 func remoteConfig(remote string) [][2]string {
 	u, err := url.Parse(remote)
 	if err != nil || u.User == nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return [][2]string{{"remote.origin.url", remote}}
 	}
-	pass, _ := u.User.Password()
-	auth := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pass))
-	u.User = nil
-	return [][2]string{
-		{"remote.origin.url", u.String()},
-		{"http.extraHeader", "Authorization: Basic " + auth},
+	pass, ok := u.User.Password()
+	if !ok {
+		return [][2]string{{"remote.origin.url", remote}}
 	}
+	header := basicAuthHeader(u.User.Username(), pass)
+	u.User = nil
+	return credentialConfig(u.String(), header)
+}
+
+func stripUser(remote string) string {
+	u, err := url.Parse(remote)
+	if err != nil || u.User == nil {
+		return remote
+	}
+	u.User = nil
+	return u.String()
+}
+
+func basicAuthHeader(user, pass string) string {
+	return "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 }
 
 type remoteState struct {
@@ -293,7 +361,7 @@ func (c *cache) export(ctx context.Context, sha, dst string) error {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return err
 	}
-	_, err = execGitEnv(ctx, "", c.remote, nil, []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")},
+	_, err = execGitEnv(ctx, "", []string{c.remote}, nil, []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")},
 		"--git-dir="+c.dir, "--work-tree="+dst, "read-tree", "--reset", "-u", sha)
 	return err
 }
