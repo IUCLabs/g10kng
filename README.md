@@ -63,6 +63,14 @@ Switching mode rebuilds every environment on the next deploy.
 `cachedir` must be on the same volume as `data_dir` when `data_dir` is
 shared: each slot's `.git` file holds the absolute path of its cache.
 
+Environment links, the seed's `current` link and the hook
+`{{environmentpath}}` link are relative to the link's own directory, so
+`basedir` and `data_dir` should share a mounted parent (e.g. one RWX volume
+holding both) for the links to keep resolving when that volume is mounted at
+another path. When the two share no parent below `/` the links are absolute.
+Absolute links left by older versions are still honoured and are rewritten
+relative, atomically, the next time their environment is reconciled.
+
 Remote URLs are passed to git per fetch and never written to the cache's
 config.
 
@@ -92,6 +100,12 @@ The basedir link still names the old slot while hooks run, so tools that
 resolve environments by name (`puppet generate types`) must be pointed at
 `{{environmentpath}}` to write into the new slot. Unknown placeholders are
 rejected at config load.
+
+Hooks run wherever g10kng runs (host or pod), against the paths as g10kng
+sees them. A hook such as `puppet generate types` must therefore run where
+those paths resolve and the puppet binary exists: in Kubernetes run g10kng in
+the same pod and image as puppet with the volume mounted at the same path, or
+wrap the hook to translate paths.
 
 A hook exceeding its `timeout`, or a cancelled deploy, gets SIGTERM sent to its
 process group, then SIGKILL 10s later. A failing hook fails the slot: no
@@ -172,7 +186,7 @@ is still rebuilt when a module branch, tag or `:latest` release moved.
 ## Layout
 
 ```
-<basedir>/<env> -> <data_dir>/<env>/<N>     symlink, swapped atomically
+<basedir>/<env> -> <data_dir>/<env>/<N>     relative symlink, swapped atomically
 <data_dir>/
   .lock                                     flock, one run per data_dir
   .cache/                                   bare git repos per source/module
