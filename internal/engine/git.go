@@ -150,7 +150,10 @@ func (c *cache) remoteConfig(ctx context.Context) ([][2]string, []string, error)
 	cfg := remoteConfig(c.remote)
 	secrets := []string{c.remote}
 	if len(cfg) > 1 {
-		return cfg, append(secrets, cfg[1][1]), nil
+		u, _ := url.Parse(c.remote)
+		pass, _ := u.User.Password()
+		_, rawPass, _ := strings.Cut(u.User.String(), ":")
+		return cfg, append(secrets, append(authSecrets(u.User.Username(), pass), rawPass)...), nil
 	}
 	user, pass, ok, err := c.auth.Credentials(ctx, c.remote)
 	if err != nil {
@@ -159,8 +162,14 @@ func (c *cache) remoteConfig(ctx context.Context) ([][2]string, []string, error)
 	if !ok {
 		return cfg, secrets, nil
 	}
-	header := basicAuthHeader(user, pass)
-	return append(cfg, [2]string{"http.extraHeader", header}), append(secrets, header, pass), nil
+	return append(cfg, [2]string{"http.extraHeader", basicAuthHeader(user, pass)}), append(secrets, authSecrets(user, pass)...), nil
+}
+
+// authSecrets are the forms a Basic credential can take in git's stderr: the
+// header, its bare base64 value and the password.
+func authSecrets(user, pass string) []string {
+	b64 := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	return []string{"Authorization: Basic " + b64, b64, pass}
 }
 
 func remoteConfig(remote string) [][2]string {

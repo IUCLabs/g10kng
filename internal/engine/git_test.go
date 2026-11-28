@@ -217,3 +217,24 @@ func TestCredentialsErrorFailsFetch(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestGitErrorRedactsBareAndDecodedSecrets(t *testing.T) {
+	helper, _ := credentialHelper(t, "tok3n")
+	auth := gitauth.New([]gitauth.Rule{{Match: "https://git.example.com/", Helper: []string{helper}}})
+	for remote, leaks := range map[string][]string{
+		"https://git.example.com/team/r.git":           {"tok3n", base64.StdEncoding.EncodeToString([]byte("bot:tok3n"))},
+		"https://u:p%40ssw0rd@git.example.com/t/r.git": {"p@ssw0rd", "p%40ssw0rd", base64.StdEncoding.EncodeToString([]byte("u:p@ssw0rd"))},
+	} {
+		fakeGit(t, "echo 'fatal: "+strings.Join(leaks, " ")+"' >&2\nexit 128\n")
+		c := &cache{dir: filepath.Join(t.TempDir(), "c.git"), remote: remote, auth: auth}
+		_, err := c.gitRemote(context.Background(), "ls-remote", "origin")
+		if err == nil {
+			t.Fatalf("%s: failing git succeeded", remote)
+		}
+		for _, leak := range leaks {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s: error leaks %q: %v", remote, leak, err)
+			}
+		}
+	}
+}

@@ -4,7 +4,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -73,7 +72,8 @@ type G10kng struct {
 	Credentials       []Credential      `yaml:"credentials"`
 }
 
-// Credential supplies HTTP credentials for remotes whose URL starts with Match.
+// Credential supplies HTTP credentials for remotes under Match: same scheme
+// and host:port, path under Match's path as a directory prefix.
 type Credential struct {
 	Match            string     `yaml:"match"`
 	GitHubApp        *GitHubApp `yaml:"github_app"`
@@ -313,11 +313,6 @@ func (c *Config) applyDefaults() {
 			}
 		}
 	}
-	for _, c := range g.Credentials {
-		if c.GitHubApp != nil && c.GitHubApp.APIURL == "" {
-			c.GitHubApp.APIURL = gitauth.DefaultAPIURL
-		}
-	}
 	if g.PuppetserverFlush.URL == "" {
 		g.PuppetserverFlush.URL = DefaultPuppetserverURL
 	}
@@ -436,17 +431,18 @@ func isWithin(dir, parent string) bool {
 
 func validateCredentials(creds []Credential) []error {
 	var errs []error
-	seen := map[string]bool{}
+	seen := map[gitauth.Match]bool{}
 	for i, c := range creds {
 		where := fmt.Sprintf("g10kng.credentials[%d]", i)
 		if c.Match == "" {
 			errs = append(errs, fmt.Errorf("%s.match is required", where))
-		} else if !isHTTPURL(c.Match) {
-			errs = append(errs, fmt.Errorf("%s.match must be an http(s) URL prefix without credentials, got %q", where, c.Match))
-		} else if seen[c.Match] {
+		} else if m, err := gitauth.ParseMatch(c.Match); err != nil {
+			errs = append(errs, fmt.Errorf("%s.match %q: %w", where, c.Match, err))
+		} else if seen[m] {
 			errs = append(errs, fmt.Errorf("%s: duplicate match %q", where, c.Match))
+		} else {
+			seen[m] = true
 		}
-		seen[c.Match] = true
 		switch {
 		case c.GitHubApp != nil && len(c.CredentialHelper) > 0:
 			errs = append(errs, fmt.Errorf("%s: github_app and credential_helper are mutually exclusive", where))
@@ -469,8 +465,10 @@ func validateGitHubApp(where string, a *GitHubApp) []error {
 	if a.InstallationID < 0 {
 		errs = append(errs, fmt.Errorf("%s.installation_id must not be negative, got %d", where, a.InstallationID))
 	}
-	if a.APIURL != "" && !isHTTPURL(a.APIURL) {
-		errs = append(errs, fmt.Errorf("%s.api_url must be an http(s) URL, got %q", where, a.APIURL))
+	if a.APIURL != "" {
+		if err := gitauth.CheckAPIURL(a.APIURL); err != nil {
+			errs = append(errs, fmt.Errorf("%s.api_url %q: %w", where, a.APIURL, err))
+		}
 	}
 	if a.PrivateKeyFile == "" {
 		return append(errs, fmt.Errorf("%s.private_key_file is required", where))
@@ -483,11 +481,6 @@ func validateGitHubApp(where string, a *GitHubApp) []error {
 		errs = append(errs, fmt.Errorf("%s.private_key_file %s: %w", where, a.PrivateKeyFile, err))
 	}
 	return errs
-}
-
-func isHTTPURL(s string) bool {
-	u, err := url.Parse(s)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
 }
 
 // GitAuthRules converts the credentials block for gitauth.New.

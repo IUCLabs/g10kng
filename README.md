@@ -85,9 +85,12 @@ source sets `prefix` (`true` uses the source name).
 ## Git credentials
 
 `g10kng.credentials` supplies HTTP credentials for control repo sources and
-Puppetfile git modules whose remote URL starts with `match`; the longest
-matching prefix wins. Credentials embedded in a remote URL take precedence
-over any rule. Credentials reach git as an `Authorization` header through
+Puppetfile git modules whose remote URL falls under `match`: scheme and
+host:port must be equal, and the `match` path is a directory prefix, so
+`https://github.com/IUCLabs` covers `https://github.com/IUCLabs/r.git` but
+not `https://github.com/IUCLabsEvil/r.git`. The longest matching path wins.
+`match` and `api_url` must be https (http only to a loopback host).
+Credentials embedded in a remote URL take precedence over any rule. Credentials reach git as an `Authorization` header through
 the environment, never on argv, on disk, in metadata or in logs.
 
 ```yaml
@@ -105,9 +108,12 @@ g10kng:
 
 `github_app` signs a JWT with the App key (PKCS#1 or PKCS#8 PEM, re-read on
 every mint) and exchanges it for an installation token, cached in memory
-and renewed 5 minutes before expiry. `credential_helper` is run with `get`
-per fetch, speaking git's credential-helper protocol (`protocol`, `host`,
-`path` on stdin; `username`, `password` on stdout).
+and renewed 5 minutes before expiry. Tokens are requested with
+`contents: read` only; a looked-up installation the mint reports as gone
+is looked up once more. `credential_helper` is run with `get` per fetch,
+speaking git's credential-helper protocol (`protocol`, `host`, `path` on
+stdin; `username`, `password` on stdout); remotes whose host or path holds
+a newline or NUL are refused.
 
 To set up a GitHub App: create it with only the **Contents: read**
 repository permission and no webhook, install it on the org with access to

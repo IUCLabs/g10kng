@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,9 +97,11 @@ type Server struct {
 	// Installations maps "owner/repo" to an installation id.
 	Installations map[string]int64
 	Deny          map[int64]bool
-	TTL           time.Duration
-	Delay         time.Duration
-	Now           func() time.Time
+	// Gone installations answer a mint with 404, as after an uninstall.
+	Gone  map[int64]bool
+	TTL   time.Duration
+	Delay time.Duration
+	Now   func() time.Time
 
 	mu      sync.Mutex
 	lookups int
@@ -110,6 +113,7 @@ func New(t *testing.T) *Server {
 		AppID:         1234,
 		Installations: map[string]int64{},
 		Deny:          map[int64]bool{},
+		Gone:          map[int64]bool{},
 		TTL:           time.Hour,
 		Now:           time.Now,
 		mints:         map[int64]int{},
@@ -140,6 +144,33 @@ func (s *Server) SetDeny(install int64, deny bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Deny[install] = deny
+}
+
+func (s *Server) SetGone(install int64, gone bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Gone[install] = gone
+}
+
+// Reinstall moves repo to a new installation and retires the old one.
+func (s *Server) Reinstall(repo string, id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Gone[s.Installations[repo]] = true
+	s.Installations[repo] = id
+}
+
+// wantMintBody is the only token request the fake accepts: read-only
+// contents, no repository restriction.
+const wantMintBody = `{"permissions":{"contents":"read"}}`
+
+func validMintBody(r *http.Request) bool {
+	var got, want any
+	if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+		return false
+	}
+	_ = json.Unmarshal([]byte(wantMintBody), &want)
+	return reflect.DeepEqual(got, want) && r.Header.Get("Content-Type") == "application/json"
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -183,6 +214,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mints[install]++
+	if !validMintBody(r) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "want body " + wantMintBody})
+		return
+	}
+	if s.Gone[install] {
+		writeJSON(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
 	if s.Deny[install] {
 		writeJSON(w, http.StatusForbidden, map[string]string{"message": "denied"})
 		return

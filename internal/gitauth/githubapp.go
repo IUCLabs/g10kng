@@ -1,6 +1,7 @@
 package gitauth
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -100,18 +101,35 @@ func apiURL(a *App) string {
 	return strings.TrimRight(a.APIURL, "/")
 }
 
+// mintBody scopes every installation token to read-only contents. It names
+// no repositories so one token serves every repo of an installation.
+var mintBody = []byte(`{"permissions":{"contents":"read"}}`)
+
 // appToken returns a cached installation token, minting one when absent or
 // within refreshBefore of expiry. Concurrent callers for one installation
-// share a single mint.
+// share a single mint. A looked-up installation the mint reports as gone is
+// looked up once more, since the app may have been reinstalled.
 func (p *Provider) appToken(ctx context.Context, a *App, remote *url.URL) (string, error) {
 	api := apiURL(a)
-	install := a.InstallationID
-	if install == 0 {
-		var err error
-		if install, err = p.installation(ctx, a, api, remote); err != nil {
+	if a.InstallationID != 0 {
+		return p.mint(ctx, a, api, a.InstallationID)
+	}
+	for attempt := 0; ; attempt++ {
+		install, err := p.installation(ctx, a, api, remote)
+		if err != nil {
 			return "", err
 		}
+		tok, err := p.mint(ctx, a, api, install)
+		var he *httpError
+		if attempt == 0 && errors.As(err, &he) && (he.status == http.StatusNotFound || he.status == http.StatusUnauthorized) {
+			p.forgetInstallation(a, api, remote, install)
+			continue
+		}
+		return tok, err
 	}
+}
+
+func (p *Provider) mint(ctx context.Context, a *App, api string, install int64) (string, error) {
 	key := tokenKey{api: api, app: a.AppID, install: install}
 	p.mu.Lock()
 	e, ok := p.tokens[key]
@@ -135,7 +153,7 @@ func (p *Provider) appToken(ctx context.Context, a *App, remote *url.URL) (strin
 		ExpiresAt time.Time `json:"expires_at"`
 	}
 	path := fmt.Sprintf("/app/installations/%d/access_tokens", install)
-	if err := p.call(ctx, http.MethodPost, api+path, jwt, &resp); err != nil {
+	if err := p.call(ctx, http.MethodPost, api+path, jwt, mintBody, &resp); err != nil {
 		return "", fmt.Errorf("github app %d: mint installation %d token: %w", a.AppID, install, err)
 	}
 	if resp.Token == "" || resp.ExpiresAt.IsZero() {
@@ -147,19 +165,12 @@ func (p *Provider) appToken(ctx context.Context, a *App, remote *url.URL) (strin
 
 // installation looks up the installation covering the remote's owner/repo.
 func (p *Provider) installation(ctx context.Context, a *App, api string, remote *url.URL) (int64, error) {
-	parts := strings.Split(strings.TrimSuffix(strings.Trim(remote.Path, "/"), ".git"), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return 0, fmt.Errorf("github app %d: installation lookup: remote path %q is not /<owner>/<repo>", a.AppID, remote.Path)
+	parts, err := ownerRepo(a, remote)
+	if err != nil {
+		return 0, err
 	}
 	key := installKey{api: api, app: a.AppID, repo: parts[0] + "/" + parts[1]}
-	p.mu.Lock()
-	e, ok := p.installs[key]
-	if !ok {
-		e = &installEntry{}
-		p.installs[key] = e
-	}
-	p.mu.Unlock()
-
+	e := p.installEntry(key)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.id != 0 {
@@ -173,7 +184,7 @@ func (p *Provider) installation(ctx context.Context, a *App, api string, remote 
 		ID int64 `json:"id"`
 	}
 	path := "/repos/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1]) + "/installation"
-	if err := p.call(ctx, http.MethodGet, api+path, jwt, &resp); err != nil {
+	if err := p.call(ctx, http.MethodGet, api+path, jwt, nil, &resp); err != nil {
 		return 0, fmt.Errorf("github app %d: installation lookup for %s: %w", a.AppID, key.repo, err)
 	}
 	if resp.ID == 0 {
@@ -181,6 +192,40 @@ func (p *Provider) installation(ctx context.Context, a *App, api string, remote 
 	}
 	e.id = resp.ID
 	return e.id, nil
+}
+
+func ownerRepo(a *App, remote *url.URL) ([]string, error) {
+	parts := strings.Split(strings.TrimSuffix(strings.Trim(remote.Path, "/"), ".git"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return nil, fmt.Errorf("github app %d: installation lookup: remote path %q is not /<owner>/<repo>", a.AppID, remote.Path)
+	}
+	return parts, nil
+}
+
+func (p *Provider) installEntry(key installKey) *installEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.installs[key]
+	if !ok {
+		e = &installEntry{}
+		p.installs[key] = e
+	}
+	return e
+}
+
+// forgetInstallation drops a cached lookup unless another caller already
+// replaced it.
+func (p *Provider) forgetInstallation(a *App, api string, remote *url.URL, id int64) {
+	parts, err := ownerRepo(a, remote)
+	if err != nil {
+		return
+	}
+	e := p.installEntry(installKey{api: api, app: a.AppID, repo: parts[0] + "/" + parts[1]})
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.id == id {
+		e.id = 0
+	}
 }
 
 // appJWT reads the key on every mint so a rotated key file takes effect
@@ -201,8 +246,24 @@ func (p *Provider) appJWT(a *App) (string, error) {
 	return jwt, nil
 }
 
-func (p *Provider) call(ctx context.Context, method, target, jwt string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, target, nil)
+type httpError struct {
+	status int
+	msg    string
+}
+
+func (e *httpError) Error() string {
+	if e.msg != "" {
+		return fmt.Sprintf("HTTP %d: %s", e.status, e.msg)
+	}
+	return fmt.Sprintf("HTTP %d", e.status)
+}
+
+func (p *Provider) call(ctx context.Context, method, target, jwt string, body []byte, out any) error {
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
 		return err
 	}
@@ -210,12 +271,15 @@ func (p *Provider) call(ctx context.Context, method, target, jwt string, out any
 	req.Header.Set("Authorization", "Bearer "+jwt)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "g10kng")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
 	}
@@ -223,13 +287,10 @@ func (p *Provider) call(ctx context.Context, method, target, jwt string, out any
 		var msg struct {
 			Message string `json:"message"`
 		}
-		_ = json.Unmarshal(body, &msg)
-		if msg.Message != "" {
-			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg.Message)
-		}
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		_ = json.Unmarshal(data, &msg)
+		return &httpError{status: resp.StatusCode, msg: msg.Message}
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("decode response: %w", err)
 	}
 	return nil

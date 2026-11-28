@@ -4,6 +4,9 @@ package gitauth
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -18,10 +21,9 @@ const (
 	// refreshBefore renews a cached token this long before it expires, so a
 	// token never lapses during a long fetch.
 	refreshBefore = 5 * time.Minute
-	helperTimeout = 30 * time.Second
 )
 
-// Rule applies to every remote URL starting with Match. Exactly one of App
+// Rule applies to remotes under Match (see ParseMatch). Exactly one of App
 // and Helper is set.
 type Rule struct {
 	Match  string
@@ -37,7 +39,7 @@ type App struct {
 }
 
 type Provider struct {
-	rules  []Rule
+	rules  []rule
 	client *http.Client
 	now    func() time.Time
 
@@ -52,14 +54,115 @@ func withHTTPClient(c *http.Client) Option { return func(p *Provider) { p.client
 
 func withClock(now func() time.Time) Option { return func(p *Provider) { p.now = now } }
 
+type rule struct {
+	Rule
+	m Match
+}
+
+// Match is a parsed rule match: scheme and host:port compare exactly and the
+// path is a directory prefix, so /team covers /team and /team/... but not
+// /teamx.
+type Match struct {
+	scheme, host, path string
+}
+
+// ParseMatch parses a rule match URL. It must be https, or http to a loopback
+// host, without credentials, query or fragment.
+func ParseMatch(s string) (Match, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return Match{}, err
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return Match{}, errors.New("must be a URL prefix without credentials, query or fragment")
+	}
+	if err := checkSecure(u); err != nil {
+		return Match{}, err
+	}
+	if badPath(u.Path) {
+		return Match{}, errors.New("path must not contain . or .. segments")
+	}
+	return Match{scheme: u.Scheme, host: hostPort(u), path: strings.TrimRight(u.Path, "/") + "/"}, nil
+}
+
+// CheckAPIURL rejects a GitHub API URL that would send the app JWT in
+// cleartext.
+func CheckAPIURL(s string) error {
+	u, err := url.Parse(s)
+	if err != nil {
+		return err
+	}
+	if u.Host == "" || u.User != nil {
+		return errors.New("must be a URL without credentials")
+	}
+	return checkSecure(u)
+}
+
+func checkSecure(u *url.URL) error {
+	switch {
+	case u.Scheme == "https":
+		return nil
+	case u.Scheme == "http" && isLoopback(u.Hostname()):
+		return nil
+	default:
+		return fmt.Errorf("must be https (http only to a loopback host), got scheme %q", u.Scheme)
+	}
+}
+
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hostPort(u *url.URL) string {
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port == "" {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func badPath(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func (m Match) covers(u *url.URL) bool {
+	if u.Scheme != m.scheme || hostPort(u) != m.host || badPath(u.Path) {
+		return false
+	}
+	p := u.Path
+	if p == "" {
+		p = "/"
+	}
+	return strings.HasPrefix(p, m.path) || p == strings.TrimSuffix(m.path, "/")
+}
+
+// New drops rules whose Match does not parse; config validation reports them.
 func New(rules []Rule, opts ...Option) *Provider {
-	sorted := append([]Rule(nil), rules...)
-	sort.SliceStable(sorted, func(i, j int) bool { return len(sorted[i].Match) > len(sorted[j].Match) })
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyFromEnvironment
+	var parsed []rule
+	for _, r := range rules {
+		if m, err := ParseMatch(r.Match); err == nil {
+			parsed = append(parsed, rule{Rule: r, m: m})
+		}
+	}
+	sort.SliceStable(parsed, func(i, j int) bool { return len(parsed[i].m.path) > len(parsed[j].m.path) })
 	p := &Provider{
-		rules:    sorted,
-		client:   &http.Client{Timeout: httpTimeout, Transport: transport},
+		rules:    parsed,
+		client:   &http.Client{Timeout: httpTimeout, Transport: http.DefaultTransport.(*http.Transport).Clone()},
 		now:      time.Now,
 		tokens:   map[tokenKey]*tokenEntry{},
 		installs: map[installKey]*installEntry{},
@@ -70,7 +173,7 @@ func New(rules []Rule, opts ...Option) *Provider {
 	return p
 }
 
-// match returns the longest-prefix rule for an http(s) remote without
+// match returns the longest-path rule covering an http(s) remote without
 // embedded credentials.
 func (p *Provider) match(remote string) (*Rule, *url.URL) {
 	if p == nil {
@@ -81,8 +184,8 @@ func (p *Provider) match(remote string) (*Rule, *url.URL) {
 		return nil, nil
 	}
 	for i := range p.rules {
-		if strings.HasPrefix(remote, p.rules[i].Match) {
-			return &p.rules[i], u
+		if p.rules[i].m.covers(u) {
+			return &p.rules[i].Rule, u
 		}
 	}
 	return nil, nil

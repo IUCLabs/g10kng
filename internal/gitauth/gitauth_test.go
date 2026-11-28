@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -332,5 +333,178 @@ func TestNilProviderMatchesNothing(t *testing.T) {
 	var p *Provider
 	if _, _, ok, err := p.Credentials(context.Background(), "https://github.com/o/r"); ok || err != nil {
 		t.Errorf("nil provider: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestMatchBoundaries(t *testing.T) {
+	helper, _ := helperScript(t, "username=u\npassword=pw\n", 0)
+	for _, tc := range []struct {
+		match  string
+		remote string
+		want   bool
+	}{
+		{"https://git.example.com", "https://git.example.com/o/r.git", true},
+		{"https://git.example.com", "https://git.example.com.evil/o/r.git", false},
+		{"https://git.example.com", "https://git.example.com.evil.example/o/r.git", false},
+		{"https://git.example.com/", "https://GIT.example.com/o/r.git", true},
+		{"https://git.example.com/team", "https://git.example.com/team/r.git", true},
+		{"https://git.example.com/team", "https://git.example.com/teamx/r.git", false},
+		{"https://git.example.com/team/", "https://git.example.com/teamx/r.git", false},
+		{"https://git.example.com/team/r.git", "https://git.example.com/team/r.git", true},
+		{"https://git.example.com/team/r.git", "https://git.example.com/team/r.gitx", false},
+		{"https://git.example.com/team", "https://git.example.com/team/../other/r.git", false},
+		{"https://git.example.com/", "https://git.example.com:8443/o/r.git", false},
+		{"https://git.example.com:8443/", "https://git.example.com/o/r.git", false},
+		{"https://git.example.com:443/", "https://git.example.com/o/r.git", true},
+		{"https://git.example.com/", "http://git.example.com/o/r.git", false},
+		{"http://127.0.0.1:8080/", "https://127.0.0.1:8080/o/r.git", false},
+		{"http://127.0.0.1:8080/", "http://127.0.0.1:8080/o/r.git", true},
+	} {
+		p := New([]Rule{{Match: tc.match, Helper: []string{helper}}})
+		_, _, ok, err := p.Credentials(context.Background(), tc.remote)
+		if err != nil || ok != tc.want {
+			t.Errorf("match %s remote %s: ok=%v err=%v, want %v", tc.match, tc.remote, ok, err, tc.want)
+		}
+	}
+}
+
+func TestParseMatchRejects(t *testing.T) {
+	for _, m := range []string{
+		"http://git.example.com/",
+		"ftp://git.example.com/",
+		"git@github.com:",
+		"https://u:p@git.example.com/",
+		"https://git.example.com/?x=1",
+		"https://git.example.com/#f",
+		"https://git.example.com/a/../b",
+		"/srv/git",
+	} {
+		if _, err := ParseMatch(m); err == nil {
+			t.Errorf("%s: parsed", m)
+		}
+	}
+	for _, m := range []string{"https://git.example.com", "http://localhost:3000/o", "http://[::1]:3000/"} {
+		if _, err := ParseMatch(m); err != nil {
+			t.Errorf("%s: %v", m, err)
+		}
+	}
+}
+
+func TestCheckAPIURL(t *testing.T) {
+	for s, ok := range map[string]bool{
+		"https://api.github.com":         true,
+		"https://ghe.example.com/api/v3": true,
+		"http://127.0.0.1:9000":          true,
+		"http://api.github.com":          false,
+		"https://u:p@api.github.com":     false,
+		"api.github.com":                 false,
+	} {
+		if err := CheckAPIURL(s); (err == nil) != ok {
+			t.Errorf("%s: err = %v, want ok=%v", s, err, ok)
+		}
+	}
+}
+
+func TestCredentialHelperRejectsInjection(t *testing.T) {
+	helper, log := helperScript(t, "username=u\npassword=pw\n", 0)
+	p := New([]Rule{{Match: "https://git.example.com/", Helper: []string{helper}}})
+	for _, remote := range []string{
+		"https://git.example.com/o/r%0Ahost=evil.example",
+		"https://git.example.com/o/r%0D.git",
+		"https://git.example.com/o/r%00.git",
+	} {
+		_, _, ok, err := p.Credentials(context.Background(), remote)
+		if err == nil || ok || !strings.Contains(err.Error(), "newline or NUL") {
+			t.Errorf("%s: ok=%v err=%v", remote, ok, err)
+		}
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Errorf("helper ran for an injecting remote: %v", err)
+	}
+}
+
+func TestCredentialHelperTimeoutKillsChildren(t *testing.T) {
+	oldTimeout, oldDelay := helperTimeout, helperWaitDelay
+	helperTimeout, helperWaitDelay = 200*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { helperTimeout, helperWaitDelay = oldTimeout, oldDelay })
+	dir := t.TempDir()
+	pids := filepath.Join(dir, "pids")
+	// One child stays in the helper's process group, one escapes it with
+	// setsid; both hold stdout open.
+	body := fmt.Sprintf("#!/bin/sh\nsleep 30 &\necho $! > %q\nsetsid sleep 30 &\necho $! >> %q\nsleep 30\n", pids, pids)
+	helper := writeFile(t, "helper", body, 0o755)
+	p := New([]Rule{{Match: "https://git.example.com/", Helper: []string{helper}}})
+
+	start := time.Now()
+	_, _, _, err := p.Credentials(context.Background(), "https://git.example.com/o/r.git")
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("helper returned after %s", took)
+	}
+	if err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Errorf("err = %v", err)
+	}
+	var group, escaped int
+	if _, err := fmt.Sscan(readPIDs(t, pids), &group, &escaped); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(escaped, syscall.SIGKILL) })
+	deadline := time.Now().Add(2 * time.Second)
+	for alive(group) {
+		if time.Now().After(deadline) {
+			t.Fatalf("in-group child %d survived the timeout", group)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func readPIDs(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// alive reports whether pid exists and is not a zombie awaiting its parent.
+func alive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	_, rest, _ := strings.Cut(string(stat), ") ")
+	return !strings.HasPrefix(rest, "Z")
+}
+
+func TestAppTokenRelooksUpGoneInstallation(t *testing.T) {
+	gh := githubtest.New(t)
+	gh.Installations["o/r"] = 21
+	p := New([]Rule{{Match: "https://github.com/", App: newApp(t, gh, 0)}}, withHTTPClient(gh.Client()))
+	ctx := context.Background()
+	if _, pass, _, err := p.Credentials(ctx, "https://github.com/o/r.git"); err != nil || pass != gh.TokenFor(21, 1) {
+		t.Fatalf("first: token %q err %v", pass, err)
+	}
+
+	gh.Reinstall("o/r", 22)
+	p.tokens = map[tokenKey]*tokenEntry{}
+	_, pass, _, err := p.Credentials(ctx, "https://github.com/o/r.git")
+	if err != nil || pass != gh.TokenFor(22, 1) {
+		t.Fatalf("after reinstall: token %q err %v", pass, err)
+	}
+	if gh.Lookups() != 2 {
+		t.Errorf("lookups = %d, want 2", gh.Lookups())
+	}
+
+	gh.Reinstall("o/r", 23)
+	gh.SetGone(23, true)
+	p.tokens = map[tokenKey]*tokenEntry{}
+	if _, _, _, err := p.Credentials(ctx, "https://github.com/o/r.git"); err == nil || !strings.Contains(err.Error(), "mint installation 23 token: HTTP 404") {
+		t.Errorf("still gone: err = %v", err)
+	}
+	if gh.Lookups() != 3 {
+		t.Errorf("lookups = %d, want 3: one retry per failure", gh.Lookups())
 	}
 }
