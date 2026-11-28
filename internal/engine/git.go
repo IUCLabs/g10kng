@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -141,10 +142,16 @@ func (c *cache) gitRemote(ctx context.Context, args ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return execGit(ctx, "", secrets, cfg, append([]string{"--git-dir=" + c.dir}, args...)...)
+	out, err := execGit(ctx, "", secrets, cfg, append([]string{"--git-dir=" + c.dir}, args...)...)
+	if err != nil && len(cfg) > 1 && redirectStatus.MatchString(err.Error()) {
+		return "", fmt.Errorf("%w (remote redirected; credentials are not sent across redirects, use the canonical URL)", err)
+	}
+	return out, err
 }
 
-// remoteConfig prefers credentials embedded in the URL and otherwise asks the
+var redirectStatus = regexp.MustCompile(`returned error: 3\d\d\b`)
+
+// remoteConfig prefers a password embedded in the URL and otherwise asks the
 // configured credentials rules; it returns the values to redact from errors.
 func (c *cache) remoteConfig(ctx context.Context) ([][2]string, []string, error) {
 	cfg := remoteConfig(c.remote)
@@ -162,7 +169,17 @@ func (c *cache) remoteConfig(ctx context.Context) ([][2]string, []string, error)
 	if !ok {
 		return cfg, secrets, nil
 	}
-	return append(cfg, [2]string{"http.extraHeader", basicAuthHeader(user, pass)}), append(secrets, authSecrets(user, pass)...), nil
+	return credentialConfig(stripUser(c.remote), basicAuthHeader(user, pass)), append(secrets, authSecrets(user, pass)...), nil
+}
+
+// credentialConfig disables redirects because git sends http.extraHeader to
+// whatever host a redirect names.
+func credentialConfig(remote, header string) [][2]string {
+	return [][2]string{
+		{"remote.origin.url", remote},
+		{"http.extraHeader", header},
+		{"http.followRedirects", "false"},
+	}
 }
 
 // authSecrets are the forms a Basic credential can take in git's stderr: the
@@ -172,18 +189,29 @@ func authSecrets(user, pass string) []string {
 	return []string{"Authorization: Basic " + b64, b64, pass}
 }
 
+// remoteConfig moves a password embedded in an http(s) URL into a header; a
+// username alone is left for a credentials rule.
 func remoteConfig(remote string) [][2]string {
 	u, err := url.Parse(remote)
 	if err != nil || u.User == nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return [][2]string{{"remote.origin.url", remote}}
 	}
-	pass, _ := u.User.Password()
+	pass, ok := u.User.Password()
+	if !ok {
+		return [][2]string{{"remote.origin.url", remote}}
+	}
 	header := basicAuthHeader(u.User.Username(), pass)
 	u.User = nil
-	return [][2]string{
-		{"remote.origin.url", u.String()},
-		{"http.extraHeader", header},
+	return credentialConfig(u.String(), header)
+}
+
+func stripUser(remote string) string {
+	u, err := url.Parse(remote)
+	if err != nil || u.User == nil {
+		return remote
 	}
+	u.User = nil
+	return u.String()
 }
 
 func basicAuthHeader(user, pass string) string {

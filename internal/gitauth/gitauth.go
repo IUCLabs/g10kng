@@ -79,8 +79,8 @@ func ParseMatch(s string) (Match, error) {
 	if err := checkSecure(u); err != nil {
 		return Match{}, err
 	}
-	if badPath(u.Path) {
-		return Match{}, errors.New("path must not contain . or .. segments")
+	if badPath(u.Path) || ambiguousPath(u) {
+		return Match{}, errors.New("path must not contain . or .. segments, an encoded / or a backslash")
 	}
 	return Match{scheme: u.Scheme, host: hostPort(u), path: strings.TrimRight(u.Path, "/") + "/"}, nil
 }
@@ -140,8 +140,14 @@ func badPath(p string) bool {
 	return false
 }
 
+// ambiguousPath reports a path whose segments a server may split differently
+// from the decoded form: an encoded slash or any backslash.
+func ambiguousPath(u *url.URL) bool {
+	return strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") || strings.Contains(u.Path, `\`)
+}
+
 func (m Match) covers(u *url.URL) bool {
-	if u.Scheme != m.scheme || hostPort(u) != m.host || badPath(u.Path) {
+	if u.Scheme != m.scheme || hostPort(u) != m.host || badPath(u.Path) || ambiguousPath(u) {
 		return false
 	}
 	p := u.Path
@@ -170,19 +176,26 @@ func New(rules []Rule, opts ...Option) *Provider {
 	for _, o := range opts {
 		o(p)
 	}
+	client := *p.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	p.client = &client
 	return p
 }
 
-// match returns the longest-path rule covering an http(s) remote without
-// embedded credentials.
+// match returns the longest-path rule covering an http(s) remote without an
+// embedded password; an embedded username is dropped.
 func (p *Provider) match(remote string) (*Rule, *url.URL) {
 	if p == nil {
 		return nil, nil
 	}
 	u, err := url.Parse(remote)
-	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, nil
 	}
+	if _, ok := u.User.Password(); ok {
+		return nil, nil
+	}
+	u.User = nil
 	for i := range p.rules {
 		if p.rules[i].m.covers(u) {
 			return &p.rules[i].Rule, u

@@ -10,10 +10,13 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -282,6 +285,15 @@ func TestCredentialHelperProtocol(t *testing.T) {
 	}
 }
 
+func TestCredentialHelperCRLFOutput(t *testing.T) {
+	helper, _ := helperScript(t, "username=bot\r\npassword=hunter2\r\n", 0)
+	p := New([]Rule{{Match: "https://git.example.com/", Helper: []string{helper}}})
+	user, pass, _, err := p.Credentials(context.Background(), "https://git.example.com/r.git")
+	if err != nil || user != "bot" || pass != "hunter2" {
+		t.Errorf("creds = %q:%q err=%v", user, pass, err)
+	}
+}
+
 func TestCredentialHelperFailures(t *testing.T) {
 	failing, _ := helperScript(t, "password=leaked\n", 3)
 	nopass, _ := helperScript(t, "username=bot\n", 0)
@@ -315,6 +327,7 @@ func TestMatchLongestPrefixWins(t *testing.T) {
 		"https://git.example.com/other/repo.git":      "short",
 		"https://git.example.com/teamx/repo.git":      "short",
 		"https://user:pw@git.example.com/team/r.git":  "",
+		"https://git@git.example.com/team/r.git":      "long",
 		"ssh://git@git.example.com/team/r.git":        "",
 		"https://elsewhere.example.com/team/repo.git": "",
 		"/srv/git/team/repo.git":                      "",
@@ -359,6 +372,12 @@ func TestMatchBoundaries(t *testing.T) {
 		{"https://git.example.com/", "http://git.example.com/o/r.git", false},
 		{"http://127.0.0.1:8080/", "https://127.0.0.1:8080/o/r.git", false},
 		{"http://127.0.0.1:8080/", "http://127.0.0.1:8080/o/r.git", true},
+		{"https://git.example.com/team/x/", "https://git.example.com/team%2Fx/r.git", false},
+		{"https://git.example.com/team/x/", "https://git.example.com/team%2fx/r.git", false},
+		{"https://git.example.com/team/", "https://git.example.com/team/x%2F..%2F..%2Fother/r.git", false},
+		{"https://git.example.com/team/", "https://git.example.com/team%5Cx/r.git", false},
+		{"https://git.example.com/", "https://git.example.com/team%5cx/r.git", false},
+		{"https://git.example.com/team/", "https://git.example.com/team/r%20x.git", true},
 	} {
 		p := New([]Rule{{Match: tc.match, Helper: []string{helper}}})
 		_, _, ok, err := p.Credentials(context.Background(), tc.remote)
@@ -377,6 +396,8 @@ func TestParseMatchRejects(t *testing.T) {
 		"https://git.example.com/?x=1",
 		"https://git.example.com/#f",
 		"https://git.example.com/a/../b",
+		"https://git.example.com/a%2Fb/",
+		"https://git.example.com/a%5Cb/",
 		"/srv/git",
 	} {
 		if _, err := ParseMatch(m); err == nil {
@@ -506,5 +527,26 @@ func TestAppTokenRelooksUpGoneInstallation(t *testing.T) {
 	}
 	if gh.Lookups() != 3 {
 		t.Errorf("lookups = %d, want 3: one retry per failure", gh.Lookups())
+	}
+}
+
+func TestAPIRedirectIsNotFollowed(t *testing.T) {
+	var followed atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Store(true)
+	}))
+	defer target.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+	app := &App{AppID: 1, InstallationID: 2, PrivateKeyFile: githubtest.KeyFile(t), APIURL: api.URL}
+	p := New([]Rule{{Match: "https://github.com/", App: app}})
+	_, _, _, err := p.Credentials(context.Background(), "https://github.com/o/r")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 307: refusing redirect") {
+		t.Errorf("err = %v, want a refused redirect", err)
+	}
+	if followed.Load() {
+		t.Error("API client followed the redirect")
 	}
 }

@@ -283,6 +283,9 @@ func (p *Provider) call(ctx context.Context, method, target, jwt string, body []
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
 	}
+	if resp.StatusCode/100 == 3 {
+		return fmt.Errorf("HTTP %d: refusing redirect to %q; set api_url to the API's canonical URL", resp.StatusCode, resp.Header.Get("Location"))
+	}
 	if resp.StatusCode/100 != 2 {
 		var msg struct {
 			Message string `json:"message"`

@@ -45,7 +45,7 @@ func runHelper(ctx context.Context, argv []string, u *url.URL) (string, string, 
 	var user, pass string
 	sc := bufio.NewScanner(&stdout)
 	for sc.Scan() {
-		k, v, _ := strings.Cut(sc.Text(), "=")
+		k, v, _ := strings.Cut(strings.TrimSuffix(sc.Text(), "\r"), "=")
 		switch k {
 		case "username":
 			user = v

@@ -90,8 +90,15 @@ host:port must be equal, and the `match` path is a directory prefix, so
 `https://github.com/IUCLabs` covers `https://github.com/IUCLabs/r.git` but
 not `https://github.com/IUCLabsEvil/r.git`. The longest matching path wins.
 `match` and `api_url` must be https (http only to a loopback host).
-Credentials embedded in a remote URL take precedence over any rule. Credentials reach git as an `Authorization` header through
-the environment, never on argv, on disk, in metadata or in logs.
+Remotes whose path holds an encoded `/` or a backslash match no rule.
+A password embedded in a remote URL takes precedence over any rule; a
+username alone is dropped and the matching rule applies. Credentials reach
+git as an `Authorization` header through the environment, never on argv, on
+disk, in metadata or in logs.
+
+Credentialed fetches do not follow HTTP redirects, so a credentialed remote
+must use its canonical URL: when a repository is renamed or moved, update
+its URL in the Puppetfile or r10k sources.
 
 ```yaml
 g10kng:
