@@ -58,3 +58,12 @@ jobs:
           distribution: goreleaser
           version: v2.20.2
           args: check
+
+  image:
+    uses: IUCLabs/workflows/.github/workflows/container-image.yml@v0.2.0
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      target: image
+      test_target: test

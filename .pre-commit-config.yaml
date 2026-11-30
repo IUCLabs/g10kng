@@ -15,3 +15,12 @@ repos:
       - id: go-fmt
       - id: go-vet
       - id: go-unit-tests
+
+  - repo: https://github.com/AleksaC/hadolint-py
+    rev: v2.15.1
+    hooks:
+      - id: hadolint
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck

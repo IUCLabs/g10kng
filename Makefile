@@ -5,7 +5,7 @@ LDFLAGS := -ldflags="-s -w -X main.version=$(VERSION)"
 OS      ?= $(shell go env GOOS)
 ARCH    ?= $(shell go env GOARCH)
 
-.PHONY: all build test lint fmt pre-commit clean install rpm rpm-package patch minor major
+.PHONY: all build test lint fmt pre-commit clean install rpm rpm-package docker docker-test patch minor major
 
 all: build
 
@@ -39,6 +39,14 @@ rpm: rpm-package
 # an already-built binary is not a separate step.
 rpm-package:
 	GOTOOLCHAIN=auto go run github.com/goreleaser/goreleaser/v2@v2.20.2 release --snapshot --clean --skip=sign
+
+IMAGE := artifactapi.k8s.syd1.au.unkin.net/docker-internal/g10kng
+
+docker:
+	docker build --build-arg VERSION=$(VERSION) --target image -t $(IMAGE):$(VERSION)-alma9 .
+
+docker-test:
+	docker build --build-arg VERSION=$(VERSION) --target test .
 
 DEFAULT_BRANCH ?= main
 
