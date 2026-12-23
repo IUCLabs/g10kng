@@ -1,3 +1,4 @@
+* @IUCLabs/maintainers
 /.github/workflows/ @IUCLabs/maintainers
 /Makefile @IUCLabs/maintainers
 /.pre-commit-config.yaml @IUCLabs/maintainers
